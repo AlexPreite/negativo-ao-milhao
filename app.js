@@ -9436,12 +9436,14 @@ function calcularFaturaMes(cartaoId, mesYM, _jaAcumulando = false) {
       const qtd = cartao.anuidade.parcelas;
       const diff = calcularMesesAtraso(mesInicio, ym);
       if (diff >= 0 && diff < qtd) {
-        const parcelaNum = diff + 1;
+        // Ajuste pontual por competência (valor/parcela comprovados em fatura do banco); não altera os demais meses
+        const ajusteMes = cartao.anuidade.ajustesMes && cartao.anuidade.ajustesMes[ym];
+        const parcelaNum = (ajusteMes && Number(ajusteMes.parcelaNum) > 0) ? Number(ajusteMes.parcelaNum) : diff + 1;
         anuidadeItem = {
           desc: 'Anuidade do Cartão',
           parcelaNum,
           totalParcelas: qtd,
-          val: Math.round(Number(cartao.anuidade.valorParcela) * 100) / 100,
+          val: Math.round(Number((ajusteMes && Number(ajusteMes.valor) >= 0 && ajusteMes.valor !== undefined) ? ajusteMes.valor : cartao.anuidade.valorParcela) * 100) / 100,
           cat: 'recorrente'
         };
         valorAnuidade = anuidadeItem.val;
@@ -9547,6 +9549,14 @@ function calcularFaturaMes(cartaoId, mesYM, _jaAcumulando = false) {
  * @param {string|null} mesRef - Competência de referência 'YYYY-MM' (default: data civil atual).
  * @returns {object} { configurado: boolean, limiteTotal: number, limiteComprometido: number, limiteDisponivel: number, pctUsado: number }
  */
+// Pagamento já realizado fora do app (ex.: pagamento antecipado). Reduz o saldo pendente da fatura,
+// mas NÃO entra em valorPago, portanto não gera nova saída no Caixa Real nem aciona rotativo.
+function valorPagoExternoFatura(fat) {
+  if (!fat || !Array.isArray(fat.pagamentosExternos)) return 0;
+  const cent = fat.pagamentosExternos.reduce((a, p) => a + Math.round((Number(p && p.valor) || 0) * 100), 0);
+  return cent / 100;
+}
+
 function calcularLimiteCartao(cartaoId, mesRef = null) {
   const cid = (cartaoId !== null && cartaoId !== undefined) ? String(cartaoId) : null;
   const cartao = (S.cartoes || []).find(c => String(c.id) === cid);
@@ -9577,7 +9587,7 @@ function calcularLimiteCartao(cartaoId, mesRef = null) {
 
   // 2. Saldo comprometido da fatura vigente (mesHoje):
   const fatHoje = calcularFaturaMes(cartao.id, mesHoje);
-  const vPagoHoje = (fatHoje.registroFatura && Number(fatHoje.registroFatura.valorPago)) || 0;
+  const vPagoHoje = ((fatHoje.registroFatura && Number(fatHoje.registroFatura.valorPago)) || 0) + valorPagoExternoFatura(fatHoje.registroFatura);
   const centavosPendenteHoje = Math.max(0, Math.round(fatHoje.valorTotalFatura * 100) - Math.round(vPagoHoje * 100));
 
   // 3. Faturas passadas (< mesHoje) não quitadas e não roladas:
@@ -9592,7 +9602,7 @@ function calcularLimiteCartao(cartaoId, mesRef = null) {
     !f.migradoDivida
   );
   faturasPassadas.forEach(fp => {
-    const vPago = Number(fp.valorPago) || 0;
+    const vPago = (Number(fp.valorPago) || 0) + valorPagoExternoFatura(fp);
     const vTot = Number(fp.valorTotal) || 0;
     const pendente = Math.max(0, Math.round(vTot * 100) - Math.round(vPago * 100));
     centavosPassado += pendente;
@@ -9656,7 +9666,7 @@ function renderCartoesTopo() {
     } else if (estaPaga) {
       statusBadge = '<span class="badge" style="background:rgba(34,197,94,0.25);color:#4ade80;font-size:10px;padding:2px 6px;">✓ Paga</span>';
       corValor = 'var(--green)';
-      textoValor = fmt(fatReg.valorPago);
+      textoValor = fmt((Number(fatReg.valorPago) || 0) + valorPagoExternoFatura(fatReg));
     } else if (estaParcial) {
       statusBadge = `<span class="badge" style="background:rgba(234,179,8,0.25);color:#facc15;font-size:10px;padding:2px 6px;">⚠️ Parcial (${fmt(fatReg.saldoRestante)} pendente)</span>`;
       corValor = 'var(--yellow)';
@@ -9731,7 +9741,7 @@ function abrirFaturaCartao(cartaoId, mesYM) {
 
   const fatReg = fatura.registroFatura;
   const estaNegativada = fatReg && (fatReg.negativada || fatReg.migradoDivida);
-  const valorJaPago = (fatReg && Number(fatReg.valorPago)) || 0;
+  const valorJaPago = ((fatReg && Number(fatReg.valorPago)) || 0) + valorPagoExternoFatura(fatReg);
   const saldoPendente = Math.max(0, Math.round((fatura.valorTotalFatura - valorJaPago) * 100) / 100);
 
   // Fatia 3 (ADR-003): Bloco de Gestão Inteligente de Limite de Crédito
@@ -9790,6 +9800,13 @@ function abrirFaturaCartao(cartaoId, mesYM) {
       elStatusBadge.style.color = '#4ade80';
       elStatusBadge.style.border = '1px solid rgba(34,197,94,0.4)';
       elStatusBadge.textContent = '✓ Paga';
+    } else if (valorJaPago > 0 && saldoPendente > 0 && !((Number(fatReg && fatReg.valorPago) || 0) > 0)) {
+      // Só pagamento já realizado fora do app (histórico): não é pagamento parcial feito pelo app
+      elStatusBadge.className = 'badge';
+      elStatusBadge.style.background = 'rgba(148,163,184,0.2)';
+      elStatusBadge.style.color = 'var(--text)';
+      elStatusBadge.style.border = '1px solid rgba(148,163,184,0.4)';
+      elStatusBadge.textContent = `⏳ Em aberto (${fmt(valorPagoExternoFatura(fatReg))} já pago fora do app • saldo ${fmt(saldoPendente)})`;
     } else if (valorJaPago > 0 && saldoPendente > 0) {
       // B2: Badge "Pago parcial / saldo pendente"
       elStatusBadge.className = 'badge';
@@ -9819,7 +9836,7 @@ function abrirFaturaCartao(cartaoId, mesYM) {
       elTotal.textContent = `${fmt(fatura.valorTotalFatura)} (Negativada)`;
       elTotal.className = 'big-num c-red';
     } else if (fatReg && fatReg.pago && saldoPendente <= 0) {
-      elTotal.textContent = `${fmt(fatReg.valorPago)} (Quitada)`;
+      elTotal.textContent = `${fmt((Number(fatReg.valorPago) || 0) + valorPagoExternoFatura(fatReg))} (Quitada)`;
       elTotal.className = 'big-num c-green';
     } else if (valorJaPago > 0 && saldoPendente > 0) {
       elTotal.textContent = `${fmt(saldoPendente)} pendente (${fmt(fatura.valorTotalFatura)} total)`;
@@ -9846,7 +9863,7 @@ function abrirFaturaCartao(cartaoId, mesYM) {
   if (btnPagarTot) {
     btnPagarTot.style.display = podePagar ? 'block' : 'none';
     if (valorJaPago > 0 && saldoPendente > 0) {
-      btnPagarTot.textContent = `💳 Pagar Complemento (${fmt(saldoPendente)})`;
+      btnPagarTot.textContent = ((Number(fatReg && fatReg.valorPago) || 0) > 0 ? '💳 Pagar Complemento (' : '💳 Pagar Saldo (') + fmt(saldoPendente) + ')';
     } else {
       btnPagarTot.textContent = '💳 Pagar Fatura Total';
     }
@@ -9972,6 +9989,8 @@ function abrirModalCompraCartao(cartaoId) {
 
   const elParcChk = document.getElementById('cc-is-parcelado');
   if (elParcChk) elParcChk.checked = false;
+  ['cc-mes-fatura','cc-parcela-inicial'].forEach(id => { const el = document.getElementById(id); if (el) el.value = ''; });
+  const elEstChk = document.getElementById('cc-is-estorno'); if (elEstChk) elEstChk.checked = false;
 
   const blocoParc = document.getElementById('cc-bloco-parcelamento');
   if (blocoParc) blocoParc.style.display = 'none';
@@ -10066,7 +10085,9 @@ function atualizarPreviewCompraModal() {
   const dVenc = cartao?.diaVencimento || 10;
   const dFech = cartao?.diaFechamento || Math.max(1, dVenc - 7);
 
-  const mesFaturaBase = calcularMesFaturaCompra(data, dFech, dVenc);
+  let mesFaturaBase = calcularMesFaturaCompra(data, dFech, dVenc);
+  const mesOv = String(document.getElementById('cc-mes-fatura')?.value || '').trim();
+  if (/^\d{4}-(0[1-9]|1[0-2])$/.test(mesOv)) mesFaturaBase = mesOv;
 
   const elVal = document.getElementById('cc-val');
   const val = parseFloat(String(elVal?.value || '0').replace(',', '.')) || 0;
@@ -10141,12 +10162,12 @@ function verificarEReabrirFatura(cartaoId, mesYM) {
 
   const fatInfo = calcularFaturaMes(cid, ym);
   const novoTotal = fatInfo.valorTotalFatura;
-  const vPago = Number(fatReg.valorPago) || 0;
+  const vPago = (Number(fatReg.valorPago) || 0) + valorPagoExternoFatura(fatReg);
   const saldoPendente = Math.max(0, Math.round((novoTotal - vPago) * 100) / 100);
 
   if (saldoPendente > 0) {
     fatReg.pago = false;
-    fatReg.pagoParcial = vPago > 0;
+    fatReg.pagoParcial = (Number(fatReg.valorPago) || 0) > 0; // só dinheiro de caixa; pagamento externo não marca parcial
     fatReg.saldoRestante = saldoPendente;
     fatReg.valorTotal = novoTotal;
   }
@@ -10195,7 +10216,15 @@ function salvarCompraCartao(dadosOverride) {
   // Fatia 2 (ADR-003): Determina competência inicial com base no ciclo de fechamento e vencimento
   const diaVencimento = cartao.diaVencimento || 10;
   const diaFechamento = cartao.diaFechamento || Math.max(1, diaVencimento - 7);
-  const mesFaturaBase = calcularMesFaturaCompra(data, diaFechamento, diaVencimento);
+  let mesFaturaBase = calcularMesFaturaCompra(data, diaFechamento, diaVencimento);
+  // Competência informada pela fatura do banco (ex.: compra de 23/10 que o banco lançou na fatura de dezembro)
+  const mesOverrideRaw = String(dadosOverride?.mesFatura ?? getElVal('cc-mes-fatura') ?? '').trim();
+  if (/^\d{4}-(0[1-9]|1[0-2])$/.test(mesOverrideRaw)) mesFaturaBase = mesOverrideRaw;
+  const isEstorno = Boolean(dadosOverride?.estorno || (typeof document !== 'undefined' && document.getElementById('cc-is-estorno')?.checked));
+  if (isEstorno && (isRecorrente || isParcelado)) {
+    if (typeof alert === 'function' && !dadosOverride) alert('Estorno/crédito só pode ser lançado como compra à vista.');
+    return { ok: false, erro: 'Estorno só à vista' };
+  }
 
   if (isRecorrente) {
     // Fatia 2 (ADR-005): Assinatura / Gasto Fixo no Cartão (default: 24 meses)
@@ -10265,17 +10294,26 @@ function salvarCompraCartao(dadosOverride) {
     const numRaw = dadosOverride?.parcelas ?? getElVal('cc-parcelas');
     const num = Math.min(48, Math.max(2, parseInt(numRaw || '2', 10) || 2));
 
-    const totalCentavos = Math.round(val * 100);
-    const baseCentavos = Math.floor(totalCentavos / num);
-    const restoCentavos = totalCentavos - (baseCentavos * num);
+    // Parcela atual (opcional): compra já em andamento. O valor informado passa a ser o VALOR DA PARCELA
+    // (como na fatura do banco) e só são criadas as parcelas de "atual" até N; o total é estimado (parcela x N).
+    const iniRaw = dadosOverride?.parcelaInicial ?? getElVal('cc-parcela-inicial');
+    const parcelaInicial = Math.max(1, parseInt(iniRaw || '1', 10) || 1);
+    if (parcelaInicial > num) {
+      if (typeof alert === 'function' && !dadosOverride) alert('A parcela atual não pode ser maior que a quantidade de parcelas.');
+      return { ok: false, erro: 'Parcela atual maior que o total' };
+    }
+    const emAndamento = parcelaInicial > 1;
+    const totalCentavos = Math.round(val * 100) * (emAndamento ? num : 1);
+    const baseCentavos = emAndamento ? Math.round(val * 100) : Math.floor(totalCentavos / num);
+    const restoCentavos = emAndamento ? 0 : totalCentavos - (baseCentavos * num);
     const grupoId = 'cc_' + Date.now() + '_' + Math.random().toString(36).substr(2, 5);
     const comprasCriadas = [];
 
-    for (let i = 1; i <= num; i++) {
+    for (let i = parcelaInicial; i <= num; i++) {
       const centavosDesta = baseCentavos + (i === num ? restoCentavos : 0);
       const vParc = centavosDesta / 100;
-      const dt = adicionarMeses(data, i - 1);
-      const mesFatura = adicionarMesesYM(mesFaturaBase, i - 1);
+      const dt = adicionarMeses(data, i - parcelaInicial);
+      const mesFatura = adicionarMesesYM(mesFaturaBase, i - parcelaInicial);
 
       const novaCompra = {
         id: Date.now() + i + Math.floor(Math.random() * 1000),
@@ -10283,7 +10321,8 @@ function salvarCompraCartao(dadosOverride) {
         desc: `${escapeHtml(desc)} (${i}/${num})`,
         descOriginal: escapeHtml(desc),
         val: vParc,
-        valTotal: Math.round(val * 100) / 100,
+        valTotal: totalCentavos / 100,
+        valorTotalEstimado: emAndamento,
         cat,
         data: dt,
         mesFatura,
@@ -10323,9 +10362,10 @@ function salvarCompraCartao(dadosOverride) {
     const novaCompra = {
       id: Date.now() + Math.floor(Math.random() * 1000),
       cartaoId,
-      desc: escapeHtml(desc),
-      val: Math.round(val * 100) / 100,
-      valTotal: Math.round(val * 100) / 100,
+      desc: escapeHtml(desc) + (isEstorno ? ' (estorno)' : ''),
+      val: (isEstorno ? -1 : 1) * Math.round(val * 100) / 100,
+      valTotal: (isEstorno ? -1 : 1) * Math.round(val * 100) / 100,
+      estorno: isEstorno,
       cat,
       data,
       mesFatura,
@@ -10453,7 +10493,8 @@ function pagarFaturaTotal(cartaoId, mesYM) {
   const idFat = `${cid}_${ym}`;
   let fat = S.faturasCartao.find(f => f.id === idFat || (String(f.cartaoId) === String(cid) && f.mes === ym));
 
-  const valorJaPago = (fat && Number(fat.valorPago)) || 0;
+  const valorJaPagoCaixa = (fat && Number(fat.valorPago)) || 0;
+  const valorJaPago = valorJaPagoCaixa + valorPagoExternoFatura(fat);
   const saldoPendente = Math.max(0, Math.round((fatura.valorTotalFatura - valorJaPago) * 100) / 100);
 
   if (saldoPendente <= 0 && fat && fat.pago) {
@@ -10480,7 +10521,7 @@ function pagarFaturaTotal(cartaoId, mesYM) {
 
   // B2: soma o complemento ao valor já pago acumulado
   fat.valorTotal = fatura.valorTotalFatura;
-  fat.valorPago = Math.round((valorJaPago + saldoPendente) * 100) / 100;
+  fat.valorPago = Math.round((valorJaPagoCaixa + saldoPendente) * 100) / 100;
   fat.pago = true;
   fat.pagoParcial = false;
   fat.saldoRestante = 0;
@@ -10549,7 +10590,7 @@ function abrirModalPagamentoParcial(cartaoId, mesYM) {
   if (!fatura.cartao) return;
 
   const fatReg = (S.faturasCartao || []).find(f => String(f.cartaoId) === String(cid) && f.mes === ym);
-  const valorJaPago = (fatReg && Number(fatReg.valorPago)) || 0;
+  const valorJaPago = ((fatReg && Number(fatReg.valorPago)) || 0) + valorPagoExternoFatura(fatReg);
   const saldoPendente = Math.max(0, Math.round((fatura.valorTotalFatura - valorJaPago) * 100) / 100);
 
   const elTot = document.getElementById('pp-valor-total');
@@ -10580,7 +10621,7 @@ function atualizarPreviewPagamentoParcial() {
 
   const fatura = calcularFaturaMes(cartaoAtualId, mesAtual);
   const fatReg = (S.faturasCartao || []).find(f => String(f.cartaoId) === String(cartaoAtualId) && f.mes === mesAtual);
-  const valorJaPago = (fatReg && Number(fatReg.valorPago)) || 0;
+  const valorJaPago = ((fatReg && Number(fatReg.valorPago)) || 0) + valorPagoExternoFatura(fatReg);
   const saldoBase = Math.max(0, Math.round((fatura.valorTotalFatura - valorJaPago) * 100) / 100);
 
   const valPago = parseFloat(String(elPago.value).replace(',', '.')) || 0;
@@ -10616,7 +10657,8 @@ function confirmarPagamentoParcial(dadosOverride) {
   const idFat = `${cid}_${ym}`;
   let fat = S.faturasCartao.find(f => f.id === idFat || (String(f.cartaoId) === String(cid) && f.mes === ym));
 
-  const valorJaPago = (fat && Number(fat.valorPago)) || 0;
+  const valorJaPagoCaixa = (fat && Number(fat.valorPago)) || 0;
+  const valorJaPago = valorJaPagoCaixa + valorPagoExternoFatura(fat);
   const saldoBase = Math.max(0, Math.round((fatura.valorTotalFatura - valorJaPago) * 100) / 100);
 
   const elPago = document.getElementById('pp-valor-pago');
@@ -10651,7 +10693,7 @@ function confirmarPagamentoParcial(dadosOverride) {
   }
 
   fat.valorTotal = fatura.valorTotalFatura;
-  fat.valorPago = Math.round((valorJaPago + valorPago) * 100) / 100;
+  fat.valorPago = Math.round((valorJaPagoCaixa + valorPago) * 100) / 100;
   fat.pago = false;
   fat.pagoParcial = true;
   fat.roladoParaProxima = true; // B1: marcação explícita de rolagem
@@ -10768,7 +10810,7 @@ function abrirModalAbaterCartao(cartaoId, mesYM) {
   if (!fatura.cartao) return;
 
   const fatReg = (S.faturasCartao || []).find(f => String(f.cartaoId) === String(cid) && f.mes === ym);
-  const valorJaPago = (fatReg && Number(fatReg.valorPago)) || 0;
+  const valorJaPago = ((fatReg && Number(fatReg.valorPago)) || 0) + valorPagoExternoFatura(fatReg);
   const saldoPendente = Math.max(0, Math.round((fatura.valorTotalFatura - valorJaPago) * 100) / 100);
 
   const elSub = document.getElementById('abater-subtitulo');
@@ -10814,7 +10856,8 @@ function confirmarAbatimentoCartao(dadosOverride) {
   const idFat = `${cid}_${ym}`;
   let fat = S.faturasCartao.find(f => f.id === idFat || (String(f.cartaoId) === String(cid) && f.mes === ym));
 
-  const valorJaPago = (fat && Number(fat.valorPago)) || 0;
+  const valorJaPagoCaixa = (fat && Number(fat.valorPago)) || 0;
+  const valorJaPago = valorJaPagoCaixa + valorPagoExternoFatura(fat);
   const saldoPendente = Math.max(0, Math.round((fatura.valorTotalFatura - valorJaPago) * 100) / 100);
 
   if (saldoPendente <= 0 && fat && fat.pago) {
@@ -10864,7 +10907,7 @@ function confirmarAbatimentoCartao(dadosOverride) {
     S.faturasCartao.push(fat);
   }
 
-  const novoValorPago = Math.round((valorJaPago + valorAbater) * 100) / 100;
+  const novoValorPago = Math.round((valorJaPagoCaixa + valorAbater) * 100) / 100;
   const novoSaldoRestante = Math.max(0, Math.round((saldoPendente - valorAbater) * 100) / 100);
 
   fat.valorTotal = fatura.valorTotalFatura;
@@ -10956,6 +10999,62 @@ function confirmarAbatimentoCartao(dadosOverride) {
     pago: fat.pago,
     pagoParcial: fat.pagoParcial
   };
+}
+
+// 4.3 Registro de pagamento JÁ REALIZADO fora do app (histórico, sem nova saída de caixa)
+function abrirModalPagamentoExterno(cartaoId, mesYM) {
+  const cid = cartaoId || cartaoAtualId;
+  const ym = mesYM ? String(mesYM).slice(0, 7) : mesAtual;
+  cartaoAtualId = cid;
+  const fatura = calcularFaturaMes(cid, ym);
+  if (!fatura.cartao) return;
+  const fatReg = (S.faturasCartao || []).find(f => String(f.cartaoId) === String(cid) && f.mes === ym);
+  const saldo = Math.max(0, Math.round((fatura.valorTotalFatura - (((fatReg && Number(fatReg.valorPago)) || 0) + valorPagoExternoFatura(fatReg))) * 100) / 100);
+  const elSub = document.getElementById('pext-subtitulo');
+  if (elSub) elSub.textContent = `Cartão ${fatura.cartao.nome} • Fatura ${mesLabel(ym)} • Saldo pendente ${fmt(saldo)}`;
+  const elV = document.getElementById('pext-valor'); if (elV) elV.value = '';
+  const elD = document.getElementById('pext-data'); if (elD) elD.value = new Date().toISOString().slice(0, 10);
+  const elO = document.getElementById('pext-obs'); if (elO) elO.value = '';
+  openM('m-pagto-externo');
+}
+
+/**
+ * Registra um pagamento que já saiu da conta do usuário antes (fora do app).
+ * Reduz o saldo pendente da fatura, mas não altera valorPago, Caixa Real, rotativo nem marca a fatura como paga/parcial.
+ * @param {Object|null} dadosOverride { cartaoId, mes, valor, data, obs }
+ */
+function confirmarPagamentoExterno(dadosOverride) {
+  const cid = dadosOverride?.cartaoId || cartaoAtualId;
+  const ym = dadosOverride?.mes ? String(dadosOverride.mes).slice(0, 7) : mesAtual;
+  const interativo = !dadosOverride;
+  const falha = (erro) => { if (interativo && typeof alert === 'function') alert(erro); return { ok: false, erro }; };
+  const fatura = calcularFaturaMes(cid, ym);
+  if (!fatura.cartao) return falha('Cartão não encontrado');
+  const valRaw = dadosOverride?.valor ?? document.getElementById('pext-valor')?.value ?? 0;
+  const valor = parseFloat(String(valRaw).replace(',', '.'));
+  if (isNaN(valor) || valor <= 0) return falha('Valor inválido');
+  const data = String(dadosOverride?.data ?? document.getElementById('pext-data')?.value ?? '').slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(data)) return falha('Informe a data real do pagamento');
+  const obs = String(dadosOverride?.obs ?? document.getElementById('pext-obs')?.value ?? '').slice(0, 120);
+  if (!Array.isArray(S.faturasCartao)) S.faturasCartao = [];
+  let fat = S.faturasCartao.find(f => String(f.cartaoId) === String(cid) && f.mes === ym);
+  const jaPago = ((fat && Number(fat.valorPago)) || 0) + valorPagoExternoFatura(fat);
+  const pendenteCent = Math.round(fatura.valorTotalFatura * 100) - Math.round(jaPago * 100);
+  if (Math.round(valor * 100) >= pendenteCent) return falha('O valor deve ser menor que o saldo pendente da fatura. Para quitar, use Pagar Total.');
+  if (!fat) {
+    fat = { id: `${cid}_${ym}`, cartaoId: cid, mes: ym, valorTotal: fatura.valorTotalFatura, valorPago: 0, pago: false, pagoParcial: false,
+      saldoRestante: fatura.valorTotalFatura, rotativoRolado: 0, negativada: false, migradoDivida: false };
+    S.faturasCartao.push(fat);
+  }
+  if (!Array.isArray(fat.pagamentosExternos)) fat.pagamentosExternos = [];
+  fat.pagamentosExternos.push({ valor: Math.round(valor * 100) / 100, data, obs, registradoEm: new Date().toISOString() });
+  fat.saldoRestante = Math.round((pendenteCent - Math.round(valor * 100)) ) / 100;
+  save();
+  closeM('m-pagto-externo');
+  render();
+  const modalFatura = document.getElementById('m-fatura-cartao');
+  if (modalFatura && modalFatura.classList.contains('open')) abrirFaturaCartao(cid, ym);
+  return { ok: true, fatura: fat, saldoRestante: fat.saldoRestante, valorPago: fat.valorPago };
 }
 
 // 5. Abertura do modal de antecipação de compras
@@ -11884,7 +11983,7 @@ function calcTotais(){
     if (fReg && (fReg.negativada || fReg.migradoDivida)) return s;
 
     const f = calcularFaturaMes(c.id, mesAtual);
-    const pago = fReg ? (Number(fReg.valorPago) || 0) : 0;
+    const pago = fReg ? ((Number(fReg.valorPago) || 0) + valorPagoExternoFatura(fReg)) : 0; // inclui pagamento já realizado fora do app (reduz o aberto, não é saída de caixa)
 
     const mesSeguinte = adicionarMesesYM(mesAtual, 1);
     const fatSeguinte = (S.faturasCartao || []).find(f => String(f.cartaoId) === String(c.id) && f.mes === mesSeguinte);
