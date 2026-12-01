@@ -447,7 +447,7 @@ function processarInadimplencia60Dias(mesReferenciaOverride) {
       const saldoTotalDevedor = Math.round(saldoVencidoTotalCentavos + centavosFuturos + centavosAnuidadeRestante) / 100;
 
       // Idempotência estrita: busca dívida pelo origemCartaoId
-      const dividaExistente = S.dividas.find(d => d.origemCartaoId === c.id);
+      const dividaExistente = S.dividas.find(d => String(d.origemCartaoId) === String(c.id));
       if (dividaExistente) {
         if (!dividaExistente.quitada && dividaExistente.saldo !== saldoTotalDevedor) {
           dividaExistente.saldo = saldoTotalDevedor;
@@ -473,7 +473,7 @@ function processarInadimplencia60Dias(mesReferenciaOverride) {
       }
     } else {
       // Se o cartão não possui inadimplência (todas faturas pagas ou roladas)
-      const idx = S.dividas.findIndex(d => d.origemCartaoId === c.id && d.negativada && !d.quitada);
+      const idx = S.dividas.findIndex(d => String(d.origemCartaoId) === String(c.id) && d.negativada && !d.quitada);
       if (idx !== -1) {
         S.dividas.splice(idx, 1);
         houveMudanca = true;
@@ -483,6 +483,13 @@ function processarInadimplencia60Dias(mesReferenciaOverride) {
         c.dataNegativacao = null;
         houveMudanca = true;
       }
+      // Reverte cancelamento por negativação nas parcelas futuras caso a fatura seja quitada
+      (S.comprasCartao || []).forEach(cp => {
+        if (String(cp.cartaoId) === cidStr && cp.canceladaNegativacao) {
+          cp.canceladaNegativacao = false;
+          houveMudanca = true;
+        }
+      });
     }
   }
 
@@ -490,6 +497,7 @@ function processarInadimplencia60Dias(mesReferenciaOverride) {
   if (houveMudanca && typeof save === 'function') {
     try {
       save();
+    _ccEditOriginalData = '';
     } catch (err) {
       console.error('Erro ao salvar estado após processar inadimplência de 60 dias:', err);
     }
@@ -1282,6 +1290,70 @@ function selecionarCirculo(circuloId) {
  * Gera um código da família único no formato FAM-XXXXXX válido por 7 dias.
  * Salva na coleção codigosFamilia/{CODIGO} no Firestore.
  */
+/**
+ * Trata erros de permissão do Firestore de forma explícita, orientando publicação de firestore.rules.
+ */
+function tratarErroPermissaoFirestore(err) {
+  const code = err?.code || '';
+  const msg = String(err?.message || err || '');
+  if (code === 'permission-denied' || msg.includes('Missing or insufficient permissions') || msg.includes('permission-denied')) {
+    const aviso = 'Permissão negada no Firestore (permission-denied). Publique o arquivo firestore.rules atualizado no Firebase Console do projeto "controle-de-despesas-8bd81" (Firestore Database > Regras).';
+    if (typeof alert === 'function') alert('⚠️ ' + aviso);
+    console.error('[Firestore Permission Denied]', aviso, err);
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Retorna informações canônicas do código da família atual (fonte única: S.codigoFamilia).
+ */
+function obterInfoCodigoFamiliaAtual() {
+  const circulo = (S.circulos || []).find(c => c.id === S.circuloAtivoId) || (typeof obterCirculoAtivo === 'function' ? obterCirculoAtivo() : null);
+  const codigo = (S.codigoFamilia || (circulo && circulo.codigoConvite) || '').trim();
+  const expiraEm = S.codigoFamiliaExpiraEm || (circulo && circulo.expiraEm) || '';
+  const naoExpirado = !expiraEm || new Date(expiraEm).getTime() > Date.now();
+  const ativoValido = Boolean(codigo && /^FAM-[A-Z0-9]{4,}$/i.test(codigo) && naoExpirado);
+  const famId = typeof docId === 'function' ? docId() : (typeof familiaId !== 'undefined' ? familiaId : 'familia-alex-gabi');
+
+  // Sincroniza espelho em memória caso tenha vindo apenas de circulo.codigoConvite
+  if (codigo && !S.codigoFamilia) {
+    S.codigoFamilia = codigo;
+    if (expiraEm && !S.codigoFamiliaExpiraEm) S.codigoFamiliaExpiraEm = expiraEm;
+  }
+
+  return {
+    codigo,
+    expiraEm,
+    ativoValido,
+    familiaId: famId,
+    codigoExibicao: codigo || famId || 'Não definido'
+  };
+}
+
+/**
+ * Garante que exista um código da família ativo e sincronizado; só regenera se forcarNovo=true ou se expirado/ausente.
+ */
+function garantirCodigoFamiliaSincronizado(forcarNovo = false, circuloId = null, papelProposto = 'membro') {
+  if (!forcarNovo) {
+    const info = obterInfoCodigoFamiliaAtual();
+    if (info.ativoValido) {
+      const circulo = (S.circulos || []).find(c => c.id === (circuloId || S.circuloAtivoId)) || (typeof obterCirculoAtivo === 'function' ? obterCirculoAtivo() : null);
+      if (circulo) {
+        circulo.codigoConvite = info.codigo;
+        if (info.expiraEm) circulo.expiraEm = info.expiraEm;
+      }
+      return {
+        codigo: info.codigo,
+        expiraEm: info.expiraEm || new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
+        papel: papelProposto,
+        link: `https://negativoaomilhao.app/convite?c=${info.codigo}&papel=${papelProposto}`
+      };
+    }
+  }
+  return gerarCodigoFamilia(circuloId, papelProposto);
+}
+
 function gerarConviteCirculo(circuloId, papelProposto = 'membro') {
   return gerarCodigoFamilia(circuloId, papelProposto);
 }
@@ -1291,9 +1363,13 @@ function gerarCodigoFamilia(circuloId, papelProposto = 'membro') {
   const famId = docId();
   const hexRandom = Math.random().toString(36).substring(2, 8).toUpperCase();
   const codigo = 'FAM-' + hexRandom;
-  const expiraEm = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(); // Validade de 7 dias
+  const expiraEmMs = Date.now() + 7 * 24 * 60 * 60 * 1000; // Validade de 7 dias
+  const expiraEm = new Date(expiraEmMs).toISOString();
   const criadoPor = fbUser ? fbUser.uid : (S.membroAtivoId || 'local');
 
+  // Fonte única de verdade: S.codigoFamilia, espelhado em circulo.codigoConvite
+  S.codigoFamilia = codigo;
+  S.codigoFamiliaExpiraEm = expiraEm;
   if (circulo) {
     circulo.codigoConvite = codigo;
     circulo.expiraEm = expiraEm;
@@ -1305,16 +1381,25 @@ function gerarCodigoFamilia(circuloId, papelProposto = 'membro') {
         familiaId: famId,
         criadoPor: criadoPor,
         expiraEm: expiraEm,
+        expiraEmMs: expiraEmMs,
         criadoEm: new Date().toISOString()
       }).catch(err => {
-        console.error('Erro ao salvar codigoFamilia no Firestore:', err);
+        if (!tratarErroPermissaoFirestore(err)) {
+          console.error('Erro ao salvar codigoFamilia no Firestore:', err);
+          if (typeof exibirToastNotificacao === 'function') {
+            exibirToastNotificacao('Falha ao registrar código na nuvem: ' + (err?.message || 'erro de rede'), '⚠️');
+          }
+        }
       });
     } catch (e) {
-      console.error('Erro ao salvar código no Firestore:', e);
+      if (!tratarErroPermissaoFirestore(e)) {
+        console.error('Erro ao salvar código no Firestore:', e);
+      }
     }
   }
 
   save();
+  if (typeof updateFamiliaStatus === 'function') updateFamiliaStatus();
   return {
     codigo,
     expiraEm,
@@ -2255,10 +2340,10 @@ function calcularProximoPrazoRecorrente(prazoBase, recorrencia) {
  */
 function toggleItemLista(listaId, itemId) {
   if (!S || !Array.isArray(S.listas)) return null;
-  const lista = S.listas.find(l => l.id === listaId);
+  const lista = S.listas.find(l => String(l.id) === String(listaId));
   if (!lista || !Array.isArray(lista.itens)) return null;
 
-  const item = lista.itens.find(i => i.id === itemId);
+  const item = lista.itens.find(i => String(i.id) === String(itemId));
   if (!item) return null;
 
   const membro = obterMembroAtivo();
@@ -2330,10 +2415,10 @@ function toggleItemLista(listaId, itemId) {
  */
 function excluirItemLista(listaId, itemId) {
   if (!S || !Array.isArray(S.listas)) return false;
-  const lista = S.listas.find(l => l.id === listaId);
+  const lista = S.listas.find(l => String(l.id) === String(listaId));
   if (!lista || !Array.isArray(lista.itens)) return false;
 
-  const idx = lista.itens.findIndex(i => i.id === itemId);
+  const idx = lista.itens.findIndex(i => String(i.id) === String(itemId));
   if (idx < 0) return false;
 
   lista.itens.splice(idx, 1);
@@ -2867,7 +2952,7 @@ function renderListas() {
       if (cContainer) {
         const frequentes = (S.historicoCompras || []).slice(0, 10);
         cContainer.innerHTML = frequentes.map(item => `
-          <button type="button" class="list-chip" onclick="readicionarItemFrequente('${lista.id}', '${escapeHtml(item.nome)}')">
+          <button type="button" class="list-chip" data-lista-id="${escapeHtml(String(lista.id))}" data-nome-item="${escapeHtml(item.nome)}" onclick="readicionarItemFrequente(this.dataset.listaId, this.dataset.nomeItem)">
             <span>+ ${escapeHtml(item.nome)}</span>
             ${!isCrianca && item.precoUltimo > 0 ? `<span style="opacity:0.7;font-size:11px;">(${fmt(item.precoUltimo)})</span>` : ''}
           </button>
@@ -5044,7 +5129,7 @@ function curtirEventoAtualDetalhe() {
 
 function enviarComentarioEventoDetalhe() {
   if (!eventoVisualizandoDetalheId) return;
-  const input = document.getElementById('ev-detalhe-novo-comentario');
+  const input = document.getElementById('ev-det-novo-comentario');
   if (!input) return;
 
   const texto = input.value.trim();
@@ -6057,6 +6142,8 @@ function criarEstadoLimpoContaNova(uidOuObj, nomeUsuario = 'Eu') {
   return {
     versaoSchema: 2,
     tema: 'claro',
+    codigoFamilia: '',
+    codigoFamiliaExpiraEm: '',
     circulos: [
       { id: `circ_${uid}`, nome: 'Minha Família', codigoConvite: '', expiraEm: '', criadoEm: new Date().toISOString() }
     ],
@@ -6104,8 +6191,9 @@ function isUsuarioAlex(user) {
   const email = (user.email || '').toLowerCase().trim();
   const phone = (user.phoneNumber || '').replace(/\D/g, '');
   return email === 'alexsander.preite@icloud.com' ||
-         email.includes('alexpreite') ||
-         phone.includes('988146347');
+         email === 'alexpreite@gmail.com' ||
+         phone === '5511988146347' ||
+         phone === '11988146347';
 }
 
 /**
@@ -6191,6 +6279,7 @@ async function resolverOuCriarContaFamilia(user) {
         const userDoc = await userDocRef.get();
         if (!userDoc || !userDoc.exists) {
           const novoEstado = criarEstadoLimpoContaNova(user);
+          delete novoEstado.apiKey; // Segurança: nunca persistir apiKey pessoal no Firestore
           await userDocRef.set(novoEstado);
         }
       } catch (errCriaDoc) {
@@ -6697,13 +6786,48 @@ function removerFotoPerfilGerenciar() {
   }
 }
 
-function deixarGrupoFamiliar() {
+async function deixarGrupoFamiliar() {
   const confirma = typeof confirm === 'function'
     ? confirm('Tem certeza de que deseja deixar este círculo familiar? Você precisará de um novo convite para entrar novamente.')
     : true;
-  if (confirma) {
-    fazerLogoffApp();
+  if (!confirma) return;
+
+  const userLogado = fbUser || (typeof window !== 'undefined' ? window.fbUser : null);
+  const famAtual = typeof docId === 'function' ? docId() : familiaId;
+
+  if (fbDb && typeof fbDb.collection === 'function' && userLogado && userLogado.uid) {
+    const uid = userLogado.uid;
+    try {
+      // 1. Desvincula contas/{uid}.familiaId apontando de volta para conta individual (uid)
+      await fbDb.collection('contas').doc(uid).set({
+        familiaId: uid,
+        codigoEntradaUsado: '',
+        atualizadoEm: new Date().toISOString()
+      }, { merge: true });
+
+      // 2. Remove uid de usuarios/{familiaId}.membrosUids
+      if (famAtual && famAtual !== uid) {
+        const famRef = fbDb.collection('usuarios').doc(famAtual);
+        const famSnap = await famRef.get();
+        if (famSnap && famSnap.exists) {
+          const dados = famSnap.data() || {};
+          const novaListaUids = Array.isArray(dados.membrosUids)
+            ? dados.membrosUids.filter(id => id !== uid)
+            : [];
+          await famRef.set({ membrosUids: novaListaUids }, { merge: true });
+        }
+      }
+    } catch (err) {
+      console.error('Erro ao desvincular usuário do grupo familiar:', err);
+      if (!tratarErroPermissaoFirestore(err)) {
+        if (typeof alert === 'function') alert('Não foi possível desvincular da família na nuvem: ' + (err.message || err));
+      }
+      return { ok: false, erro: err.message || String(err) };
+    }
   }
+
+  fazerLogoffApp(true);
+  return { ok: true };
 }
 
 function aoAlternarSwitchNotificacoes(input) {
@@ -6855,14 +6979,18 @@ function atualizarModalPerfilConta() {
     emailEl.textContent = fbUser?.email || (typeof localStorage !== 'undefined' && localStorage.getItem('dnm_sessao_ativa') === 'true' ? 'Conectado na nuvem' : 'Desconectado');
   }
 
+  const infoCod = typeof obterInfoCodigoFamiliaAtual === 'function'
+    ? obterInfoCodigoFamiliaAtual()
+    : { codigoExibicao: typeof docId === 'function' ? docId() : 'familia-alex-gabi' };
+
   const circuloNomeEl = document.getElementById('perfil-circulo-nome');
   if (circuloNomeEl) {
-    circuloNomeEl.textContent = typeof docId === 'function' ? docId() : 'familia-alex-gabi';
+    circuloNomeEl.textContent = infoCod.codigoExibicao;
   }
 
   const statusCloudEl = document.getElementById('perfil-status-nuvem');
   if (statusCloudEl) {
-    const cod = typeof docId === 'function' ? docId() : 'familia-alex-gabi';
+    const cod = infoCod.codigoExibicao;
     statusCloudEl.innerHTML = fbUser
       ? `🟢 Conectado à Nuvem (Família: <strong>${escapeHtml(cod)}</strong>)`
       : `🟠 Modo Local (Família: <strong>${escapeHtml(cod)}</strong>)`;
@@ -7231,8 +7359,8 @@ function entrarModoLocal() {
  * Limpa integralmente resíduos de família, membros e dados de cache no storage local,
  * reseta o estado S para visitante e fecha todos os modais de conta.
  */
-function fazerLogoffApp() {
-  if (typeof confirm === 'function') {
+function fazerLogoffApp(semConfirmacao = false) {
+  if (!semConfirmacao && typeof confirm === 'function') {
     if (!confirm('Deseja realmente sair da conta neste aparelho?')) return;
   }
 
@@ -7395,6 +7523,7 @@ async function loadFromCloud() {
   } catch(e) {
     console.error('Erro ao carregar dados da nuvem:', e);
   }
+  if (typeof updateFamiliaStatus === 'function') updateFamiliaStatus();
 }
 
 async function syncDrive() {
@@ -7440,14 +7569,32 @@ function salvarCodigoFamiliaLogin() {
 }
 
 function updateFamiliaStatus() {
+  if (typeof document === 'undefined') return;
+  const info = typeof obterInfoCodigoFamiliaAtual === 'function'
+    ? obterInfoCodigoFamiliaAtual()
+    : { codigo: S.codigoFamilia || '', codigoExibicao: (S.codigoFamilia || docId() || 'familia-alex-gabi') };
+  const codCanonico = info.codigoExibicao;
+
   const el = document.getElementById('familia-status');
-  if (el) el.textContent = familiaId || 'familia-alex-gabi';
+  if (el) el.textContent = codCanonico;
+
+  const tagCod = document.getElementById('fam-codigo-tag');
+  if (tagCod) tagCod.textContent = info.codigo ? `Código: ${info.codigo}` : 'Código Ativo';
+
+  const famConectado = document.getElementById('fam-codigo-conectado');
+  if (famConectado) famConectado.textContent = codCanonico;
+
+  const circuloNomeEl = document.getElementById('perfil-circulo-nome');
+  if (circuloNomeEl) circuloNomeEl.textContent = codCanonico;
+
+  const cvCodEl = document.getElementById('cv-codigo-txt');
+  if (cvCodEl && info.codigo) cvCodEl.textContent = info.codigo;
+
   const elModal = document.getElementById('perfil-status-nuvem');
   if (elModal) {
-    const cod = docId();
     elModal.innerHTML = fbUser
-      ? `🟢 Conectado à Nuvem (Família: <strong>${escapeHtml(cod)}</strong>)`
-      : `🟠 Modo Local (Família: <strong>${escapeHtml(cod)}</strong>)`;
+      ? `🟢 Conectado à Nuvem (Família: <strong>${escapeHtml(codCanonico)}</strong>)`
+      : `🟠 Modo Local (Família: <strong>${escapeHtml(codCanonico)}</strong>)`;
   }
 }
 
@@ -7469,6 +7616,7 @@ function save() {
       const dataToSync = { ...S };
       delete dataToSync.apiKey; // Segurança: nunca envia chave pessoal de IA para base compartilhada
       delete dataToSync.membroAtivoId; // Identidade local do membro ativo não deve poluir a base da família (ADR-006)
+      delete dataToSync.codigoEntradaUsado; // Campo temporário usado apenas na transação de ingresso via codigosFamilia
       if (typeof fbDb.collection === 'function') {
         const docRef = fbDb.collection('usuarios').doc(id);
         if (docRef && typeof docRef.set === 'function') {
@@ -7826,6 +7974,7 @@ function aoSelecionarFotoPerfilConta(event) {
     if (membro) {
       membro.fotoUrl = dataUrl;
       save();
+    _ccEditOriginalData = '';
       render();
       atualizarModalPerfilConta();
     }
@@ -7838,6 +7987,7 @@ function removerFotoPerfilAtual() {
   if (membro) {
     membro.fotoUrl = '';
     save();
+    _ccEditOriginalData = '';
     render();
     atualizarModalPerfilConta();
   }
@@ -7854,6 +8004,7 @@ function aoSelecionarCapaFamilia(event) {
     const dataUrl = e.target.result;
     S.fotoCapaFamiliaUrl = dataUrl;
     save();
+    _ccEditOriginalData = '';
     renderMuralInicio();
   };
   reader.readAsDataURL(file);
@@ -7882,8 +8033,10 @@ function excluirMembroModal() {
   excluirModalMembro();
 }
 
-function abrirModalConviteCirculo() {
-  const convite = typeof gerarConviteCirculo === 'function' ? gerarConviteCirculo() : null;
+function abrirModalConviteCirculo(forcarNovo = false) {
+  const convite = typeof garantirCodigoFamiliaSincronizado === 'function'
+    ? garantirCodigoFamiliaSincronizado(Boolean(forcarNovo))
+    : (typeof gerarConviteCirculo === 'function' ? gerarConviteCirculo() : null);
   if (!convite) return;
 
   const circulo = typeof obterCirculoAtivo === 'function' ? obterCirculoAtivo() : null;
@@ -7899,6 +8052,7 @@ function abrirModalConviteCirculo() {
     expiraEl.textContent = `Válido até ${d.toLocaleDateString('pt-BR')} às ${d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}`;
   }
 
+  if (typeof updateFamiliaStatus === 'function') updateFamiliaStatus();
   openM('m-convite-circulo');
 }
 
@@ -7933,7 +8087,7 @@ function copiarLinkConvite() {
 }
 
 function gerarNovoConviteModal() {
-  abrirModalConviteCirculo();
+  abrirModalConviteCirculo(true);
   exibirToastNotificacao('Novo código gerado com sucesso! ✨', '🔄');
 }
 
@@ -8012,7 +8166,7 @@ function mesclarDadosFamilia(dadosFamilia, dadosIndividuais, usuarioEntrante) {
   // 1. Identificar cartões e carteiras da conta entrante que colidem e gerar novos IDs
   (entrante.cartoes || []).forEach(c => {
     if (isSeed(c.id)) return;
-    const jaExiste = (resultado.cartoes || []).some(existente => existente.id === c.id);
+    const jaExiste = (resultado.cartoes || []).some(existente => String(existente.id) === String(c.id));
     if (jaExiste) {
       c.id = gerarNovoId('cartao', c.id);
     }
@@ -8020,7 +8174,7 @@ function mesclarDadosFamilia(dadosFamilia, dadosIndividuais, usuarioEntrante) {
 
   (entrante.carteirasBeneficio || []).forEach(w => {
     if (isSeed(w.id)) return;
-    const jaExiste = (resultado.carteirasBeneficio || []).some(existente => existente.id === w.id);
+    const jaExiste = (resultado.carteirasBeneficio || []).some(existente => String(existente.id) === String(w.id));
     if (jaExiste) {
       w.id = gerarNovoId('benef', w.id);
     }
@@ -8033,13 +8187,13 @@ function mesclarDadosFamilia(dadosFamilia, dadosIndividuais, usuarioEntrante) {
     }
   });
   (entrante.faturasCartao || []).forEach(fat => {
-    if (mapaNovosIds[fat.cartaoId]) {
-      fat.cartaoId = mapaNovosIds[fat.cartaoId];
+    if (mapaNovosIds[String(fat.cartaoId)]) {
+      fat.cartaoId = mapaNovosIds[String(fat.cartaoId)];
     }
   });
   (entrante.movimentacoesBeneficio || []).forEach(mov => {
-    if (mapaNovosIds[mov.carteiraId]) {
-      mov.carteiraId = mapaNovosIds[mov.carteiraId];
+    if (mapaNovosIds[String(mov.carteiraId)]) {
+      mov.carteiraId = mapaNovosIds[String(mov.carteiraId)];
     }
   });
 
@@ -8071,7 +8225,7 @@ function mesclarDadosFamilia(dadosFamilia, dadosIndividuais, usuarioEntrante) {
     itensEntrantes.forEach(item => {
       if (isSeed(item.id)) return; // Ignora itens de demonstração/seed
 
-      const jaExiste = resultado[chave].some(existente => existente.id === item.id);
+      const jaExiste = resultado[chave].some(existente => String(existente.id) === String(item.id));
       if (jaExiste) {
         item.id = gerarNovoId(prefixo, item.id);
       }
@@ -8166,7 +8320,7 @@ async function entrarComCodigoFamilia(codigoInput) {
   const userLogado = fbUser || (typeof window !== 'undefined' ? window.fbUser : null);
   if (!userLogado || !userLogado.uid) {
     alert('Você precisa estar conectado na sua conta para entrar em uma família. Por favor, faça login primeiro!');
-    if (typeof openM === 'function') openM('m-login');
+    if (typeof openM === 'function') openM('m-gerenciar-conta');
     return;
   }
 
@@ -8177,6 +8331,7 @@ async function entrarComCodigoFamilia(codigoInput) {
 
   try {
     let novaFamiliaId = null;
+    let resolvidoPorCodigo = false;
     const codigoUpper = codigoRaw.toUpperCase();
 
     // 1. Resolução híbrida: busca em codigosFamilia
@@ -8189,8 +8344,10 @@ async function entrarComCodigoFamilia(codigoInput) {
           return;
         }
         novaFamiliaId = infoCodigo.familiaId;
+        resolvidoPorCodigo = true;
       }
     } catch (errCod) {
+      if (tratarErroPermissaoFirestore(errCod)) return;
       console.warn('Aviso ao consultar codigosFamilia, testando resolução direta:', errCod);
     }
 
@@ -8207,6 +8364,7 @@ async function entrarComCodigoFamilia(codigoInput) {
           }
         }
       } catch (errUserDoc) {
+        if (tratarErroPermissaoFirestore(errUserDoc)) return;
         console.warn('Aviso ao consultar documento em usuarios/{id}:', errUserDoc);
       }
     }
@@ -8241,6 +8399,17 @@ async function entrarComCodigoFamilia(codigoInput) {
       console.warn('Aviso ao salvar backup individual:', eBkp);
     }
 
+    // Registra o convite em contas/{uid} ANTES de ler/escrever usuarios/{novaFamiliaId}
+    // para que a regra temConviteValidoNaConta(familiaId) autorize o get/write com segurança
+    const contaRef = fbDb.collection('contas').doc(userLogado.uid);
+    if (resolvidoPorCodigo) {
+      await contaRef.set({
+        familiaId: novaFamiliaId,
+        codigoEntradaUsado: codigoUpper,
+        atualizadoEm: new Date().toISOString()
+      }, { merge: true });
+    }
+
     const famDocRef = fbDb.collection('usuarios').doc(novaFamiliaId);
     let dadosFinais = null;
 
@@ -8248,6 +8417,7 @@ async function entrarComCodigoFamilia(codigoInput) {
       dadosFinais = mesclarDadosFamilia(dadosFamiliaExistentes, S, userLogado);
       delete dadosFinais.apiKey;
       delete dadosFinais.membroAtivoId;
+      delete dadosFinais.codigoEntradaUsado;
 
       // Garante inclusão de UID e Perfil
       if (!Array.isArray(dadosFinais.membrosUids)) dadosFinais.membrosUids = [];
@@ -8317,7 +8487,6 @@ async function entrarComCodigoFamilia(codigoInput) {
 
     if (typeof closeM === 'function') {
       closeM('m-convite-circulo');
-      closeM('m-entrar-codigo');
       closeM('m-config-perfil-full');
     }
     if (typeof render === 'function') render();
@@ -8331,7 +8500,9 @@ async function entrarComCodigoFamilia(codigoInput) {
     }
   } catch (err) {
     console.error('Erro ao entrar com código da família:', err);
-    alert('Erro ao entrar na família: ' + (err.message || err));
+    if (!tratarErroPermissaoFirestore(err)) {
+      alert('Erro ao entrar na família: ' + (err.message || err));
+    }
   }
 }
 
@@ -8410,7 +8581,16 @@ function salvarNotifPrefsModal() {
 
 // MODALS
 function openM(id){ if (typeof document !== 'undefined') document.getElementById(id)?.classList.add('open'); }
-function closeM(id){ if (typeof document !== 'undefined') document.getElementById(id)?.classList.remove('open'); }
+function closeM(id){
+  if (typeof document !== 'undefined') {
+    document.getElementById(id)?.classList.remove('open');
+    if (id === 'm-compra-cartao') {
+      const elEdit = document.getElementById('cc-edit-id');
+      if (elEdit) elEdit.value = '';
+      if (typeof _ccEditOriginalData !== 'undefined') _ccEditOriginalData = '';
+    }
+  }
+}
 if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
   document.querySelectorAll('.modal-bg').forEach(m=>{
     m.addEventListener('click',e=>{ if(e.target===m) m.classList.remove('open'); });
@@ -8503,6 +8683,7 @@ function addMembroFamilia(){
   if(!S.membrosFamilia.includes(nome)){
     S.membrosFamilia.push(nome);
     save();
+    _ccEditOriginalData = '';
     render();
   }
   input.value = '';
@@ -8512,6 +8693,7 @@ function delMembroFamilia(nome){
   if(confirm(`Deseja remover ${nome} da lista de membros da família?`)){
     S.membrosFamilia = S.membrosFamilia.filter(n => n !== nome);
     save();
+    _ccEditOriginalData = '';
     render();
   }
 }
@@ -8526,6 +8708,7 @@ function addCategoriaGasto(){
   if(!S.categoriasGastos.some(c => c.nome.toLowerCase() === nome.toLowerCase())){
     S.categoriasGastos.push({ id, nome, cor: 'c-muted' });
     save();
+    _ccEditOriginalData = '';
     render();
   }
   input.value = '';
@@ -8533,9 +8716,10 @@ function addCategoriaGasto(){
 
 function delCategoriaGasto(id){
   if(confirm('Deseja remover esta categoria de gastos?')){
-    S.categoriasGastos = (S.categoriasGastos || []).filter(c => c.id !== id);
+    S.categoriasGastos = (S.categoriasGastos || []).filter(c => String(c.id) !== String(id));
     if(!S.categoriasGastos.length) S.categoriasGastos = [...DEFAULT_CATEGORIAS_GASTOS];
     save();
+    _ccEditOriginalData = '';
     render();
   }
 }
@@ -8546,7 +8730,7 @@ function renderCategoriasConfig(){
   el.innerHTML = (S.categoriasGastos || DEFAULT_CATEGORIAS_GASTOS).map(c => `
     <div style="display:flex;justify-content:space-between;align-items:center;background:var(--bg3);padding:8px 12px;border-radius:var(--radius-sm);">
       <span>${escapeHtml(c.nome)}</span>
-      <span class="item-del" style="font-size:18px;" onclick="delCategoriaGasto('${escapeHtml(c.id)}')">×</span>
+      <span class="item-del" style="font-size:18px;" data-cat-id="${escapeHtml(String(c.id))}" onclick="delCategoriaGasto(this.dataset.catId)">×</span>
     </div>
   `).join('');
 }
@@ -8562,6 +8746,7 @@ function addTipoDivida(){
     S.tiposDivida.push({ id, nome });
     sincronizarTiposDividaMap();
     save();
+    _ccEditOriginalData = '';
     render();
   }
   input.value = '';
@@ -8569,10 +8754,11 @@ function addTipoDivida(){
 
 function delTipoDivida(id){
   if(confirm('Deseja remover este tipo de dívida?')){
-    S.tiposDivida = (S.tiposDivida || []).filter(t => t.id !== id);
+    S.tiposDivida = (S.tiposDivida || []).filter(t => String(t.id) !== String(id));
     if(!S.tiposDivida.length) S.tiposDivida = [...DEFAULT_TIPOS_DIVIDA];
     sincronizarTiposDividaMap();
     save();
+    _ccEditOriginalData = '';
     render();
   }
 }
@@ -8583,7 +8769,7 @@ function renderTiposDividaConfig(){
   el.innerHTML = (S.tiposDivida || DEFAULT_TIPOS_DIVIDA).map(t => `
     <div style="display:flex;justify-content:space-between;align-items:center;background:var(--bg3);padding:8px 12px;border-radius:var(--radius-sm);">
       <span>${escapeHtml(t.nome)}</span>
-      <span class="item-del" style="font-size:18px;" onclick="delTipoDivida('${escapeHtml(t.id)}')">×</span>
+      <span class="item-del" style="font-size:18px;" data-tipo-id="${escapeHtml(String(t.id))}" onclick="delTipoDivida(this.dataset.tipoId)">×</span>
     </div>
   `).join('');
 }
@@ -8594,7 +8780,7 @@ function renderConfig(){
     el.innerHTML = (S.membrosFamilia || []).map(nome => `
       <div style="display:flex;justify-content:space-between;align-items:center;background:var(--bg3);padding:8px 12px;border-radius:var(--radius-sm);">
         <span>${escapeHtml(nome)}</span>
-        <span class="item-del" style="font-size:18px;" onclick="delMembroFamilia('${escapeHtml(nome)}')">×</span>
+        <span class="item-del" style="font-size:18px;" data-membro-nome="${escapeHtml(nome)}" onclick="delMembroFamilia(this.dataset.membroNome)">×</span>
       </div>
     `).join('');
   }
@@ -8689,13 +8875,23 @@ function renderFiltroTitulares(containerId, titularSelecionado, onClickFnName) {
 
 // REGRAS DE INADIMPLÊNCIA & GASTOS DO MÊS
 function gastosPrevistosDoMes(){
-  return (S.gastos||[]).filter(g => (g.data||'').slice(0,7) === mesAtual && !g.canceladaNegativacao);
+  return (S.gastos||[]).filter(g =>
+    (g.data||'').slice(0,7) === mesAtual &&
+    !g.canceladaNegativacao &&
+    !(g.origemPagamento === 'cartao' || (g.cartaoId && !g.isFaturaCartao))
+  );
 }
 
 // Contas de meses anteriores que continuam não pagas acumulam no mês vigente
 // Contas com atraso >= 60 dias (migradas para S.dividas) deixam de acumular aqui
 function gastosInadimplentesDoMes(){
-  return (S.gastos||[]).filter(g => (g.data||'').slice(0,7) < mesAtual && !g.pago && !g.negociado && !g.migradoDivida);
+  return (S.gastos||[]).filter(g =>
+    (g.data||'').slice(0,7) < mesAtual &&
+    !g.pago &&
+    !g.negociado &&
+    !g.migradoDivida &&
+    !(g.origemPagamento === 'cartao' || (g.cartaoId && !g.isFaturaCartao))
+  );
 }
 
 function gastosDoMes(){
@@ -8798,7 +8994,7 @@ function atualizarPreviewParcelas(){
 }
 
 function togglePagoGasto(id){
-  const g = S.gastos.find(x => x.id === id);
+  const g = S.gastos.find(x => String(x.id) === String(id));
   if (!g) return;
   g.pago = !g.pago;
   if (g.pago) {
@@ -8909,7 +9105,7 @@ let negociandoGastoId = null;
 
 function abrirModalNegociarGasto(gastoId){
   negociandoGastoId = gastoId;
-  const g = S.gastos.find(x => x.id === gastoId);
+  const g = S.gastos.find(x => String(x.id) === String(gastoId));
   if (!g) return;
 
   const hoje = new Date().toISOString().slice(0, 10);
@@ -8949,7 +9145,7 @@ function abrirModalNegociarGasto(gastoId){
 }
 
 function atualizarResumoNegociacao(origemMudanca){
-  const g = S.gastos.find(x => x.id === negociandoGastoId);
+  const g = S.gastos.find(x => String(x.id) === String(negociandoGastoId));
   const vOrig = g ? g.val : 0;
   
   const entrada = Math.max(0, parseFloat(document.getElementById('neg-entrada').value) || 0);
@@ -8991,7 +9187,7 @@ function atualizarResumoNegociacao(origemMudanca){
 }
 
 function salvarNegociacaoGasto(){
-  const g = S.gastos.find(x => x.id === negociandoGastoId);
+  const g = S.gastos.find(x => String(x.id) === String(negociandoGastoId));
   if (!g) return;
 
   const entrada = Math.max(0, parseFloat(document.getElementById('neg-entrada').value) || 0);
@@ -9210,11 +9406,11 @@ function salvarCartao(dadosOverride) {
     return { ok: false, erro: 'Nome obrigatório' };
   }
 
-  // Sanitização contra injeção de HTML / XSS
-  const nome = escapeHtml(nomeLimpo);
+  // Armazena dado bruto sem HTML-escaping na persistência (escaping apenas na renderização)
+  const nome = nomeLimpo;
 
   const titularRaw = dadosOverride?.titular ?? getElVal('cartao-titular', 'c-titular');
-  const titular = escapeHtml(String(titularRaw || '').trim());
+  const titular = String(titularRaw || '').trim();
 
   // Taxa de rotativo / atraso (% a.m.)
   const taxaRaw = dadosOverride?.taxaRotativo ?? getElVal('cartao-taxa-atraso', 'c-taxa-rotativo');
@@ -9325,6 +9521,7 @@ function salvarCartao(dadosOverride) {
     cartaoExistente.anuidade = anuidadeObj;
 
     save();
+    _ccEditOriginalData = '';
     if (typeof document !== 'undefined') {
       closeM('m-cartao');
       render();
@@ -9351,6 +9548,7 @@ function salvarCartao(dadosOverride) {
 
     S.cartoes.push(novoCartao);
     save();
+    _ccEditOriginalData = '';
     if (typeof document !== 'undefined') {
       closeM('m-cartao');
       render();
@@ -9375,6 +9573,13 @@ function excluirCartao(id) {
   if (!confirma) return { ok: false, cancelado: true };
 
   S.cartoes = S.cartoes.filter(x => String(x.id) !== String(id));
+  // Limpeza em cascata de compras e faturas órfãs do cartão removido (preserva faturas negativadas se houver)
+  if (Array.isArray(S.comprasCartao)) {
+    S.comprasCartao = S.comprasCartao.filter(cp => String(cp.cartaoId) !== String(id));
+  }
+  if (Array.isArray(S.faturasCartao)) {
+    S.faturasCartao = S.faturasCartao.filter(f => String(f.cartaoId) !== String(id) || f.negativada);
+  }
   if (typeof closeM === 'function') {
     closeM('m-cartao');
     closeM('m-fatura-cartao');
@@ -9956,6 +10161,7 @@ function abrirFaturaCartao(cartaoId, mesYM) {
           <div style="display:flex;align-items:center;gap:8px;">
             <span style="font-weight:600;color:var(--red);">${fmt(c.val)}</span>
             ${cancelAssBtn}
+            <button type="button" style="background:none;border:none;font-size:14px;cursor:pointer;padding:2px 4px;" onclick="abrirModalCompraCartao('${escapeHtml(String(c.cartaoId || cid))}', '${escapeHtml(String(c.id))}')" title="Editar compra">✏️</button>
             <span class="item-del" style="font-size:16px;cursor:pointer;color:var(--muted);" onclick="excluirCompraCartao('${escapeHtml(String(c.id))}')" title="Excluir compra">×</span>
           </div>
         </div>`;
@@ -9972,11 +10178,20 @@ function abrirFaturaCartao(cartaoId, mesYM) {
   openM('m-fatura-cartao');
 }
 
-// Abre o modal para cadastrar compra no cartão
-function abrirModalCompraCartao(cartaoId) {
+let _ccEditOriginalData = '';
+
+// Abre o modal para cadastrar ou editar compra no cartão
+function abrirModalCompraCartao(cartaoId, compraId) {
+  _ccEditOriginalData = '';
   cartaoAtualId = cartaoId;
   const elCartaoId = document.getElementById('cc-cartao-id');
   if (elCartaoId) elCartaoId.value = cartaoId;
+
+  const elEditId = document.getElementById('cc-edit-id');
+  if (elEditId) elEditId.value = compraId ? String(compraId) : '';
+
+  const elTitle = document.getElementById('cc-modal-title');
+  if (elTitle) elTitle.textContent = compraId ? '✏️ Editar Compra no Cartão' : '🛍️ Nova Compra no Cartão';
 
   const elDesc = document.getElementById('cc-desc');
   if (elDesc) elDesc.value = '';
@@ -10025,6 +10240,44 @@ function abrirModalCompraCartao(cartaoId) {
   if (elCat) {
     const cats = S.categoriasGastos || DEFAULT_CATEGORIAS_GASTOS;
     elCat.innerHTML = cats.map(c => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.nome)}</option>`).join('');
+  }
+
+  // Modo edição: preenche campos com a compra existente
+  if (compraId && Array.isArray(S.comprasCartao)) {
+    const compra = S.comprasCartao.find(x => String(x.id) === String(compraId));
+    if (compra) {
+      if (compra.cartaoId) {
+        cartaoAtualId = compra.cartaoId;
+        if (elCartaoId) elCartaoId.value = compra.cartaoId;
+      }
+      const descLimpa = compra.descOriginal || String(compra.desc || '').replace(/\s*\(\d+\/\d+\)\s*$/, '').trim();
+      if (elDesc) elDesc.value = descLimpa;
+      if (elVal) elVal.value = compra.val;
+      if (elData) {
+        elData.value = compra.data || dataDefaultParaModal();
+        _ccEditOriginalData = compra.data || '';
+      }
+      if (elCat && compra.cat) elCat.value = compra.cat;
+
+      if (compra.parcelado) {
+        if (elParcChk) elParcChk.checked = true;
+        if (blocoParc) blocoParc.style.display = 'block';
+        if (elParcNum) elParcNum.value = String(compra.totalParcelas || 2);
+      } else if (compra.assinatura || compra.recorrente) {
+        if (elRecChk) elRecChk.checked = true;
+        if (blocoRec) blocoRec.style.display = 'block';
+        const totM = Number(compra.totalMeses) || 24;
+        if (elPrazoRec) {
+          if (totM === 12 || totM === 24) {
+            elPrazoRec.value = String(totM);
+          } else {
+            elPrazoRec.value = 'personalizado';
+            if (rowMesesPers) rowMesesPers.style.display = 'block';
+            if (elMesesRec) elMesesRec.value = String(totM);
+          }
+        }
+      }
+    }
   }
 
   atualizarPreviewCompraModal();
@@ -10076,8 +10329,8 @@ function togglePrazoRecorrenteCartao() {
 
 function atualizarPreviewCompraModal() {
   const elCartaoId = document.getElementById('cc-cartao-id');
-  const cid = elCartaoId && elCartaoId.value ? parseInt(elCartaoId.value, 10) : cartaoAtualId;
-  const cartao = (S.cartoes || []).find(c => c.id === cid);
+  const cid = elCartaoId && elCartaoId.value ? String(elCartaoId.value) : cartaoAtualId;
+  const cartao = (S.cartoes || []).find(c => String(c.id) === String(cid));
 
   const elData = document.getElementById('cc-data');
   const data = (elData && elData.value) ? elData.value : new Date().toISOString().slice(0, 10);
@@ -10150,6 +10403,39 @@ function atualizarPreviewCompraModal() {
 
 function atualizarPreviewCompraParcelada() {
   atualizarPreviewCompraModal();
+}
+
+// Reconcilia o registro persistido da fatura após criar/editar/excluir/antecipar compras
+function reconciliarRegistroFatura(cartaoId, mesYM) {
+  if (!Array.isArray(S.faturasCartao)) return;
+  const cid = String(cartaoId || '');
+  const ym = String(mesYM || '').slice(0, 7);
+  if (!cid || !ym) return;
+
+  const idx = S.faturasCartao.findIndex(f => String(f.cartaoId) === cid && f.mes === ym);
+  if (idx === -1) return;
+
+  const fatReg = S.faturasCartao[idx];
+  const fatInfo = calcularFaturaMes(cid, ym);
+  const novoTotal = fatInfo.valorTotalFatura;
+  const vPago = Number(fatReg.valorPago) || 0;
+
+  if (novoTotal <= 0 && vPago <= 0) {
+    S.faturasCartao.splice(idx, 1);
+    return;
+  }
+
+  fatReg.valorTotal = novoTotal;
+  const saldoPendente = Math.max(0, Math.round((novoTotal - vPago) * 100) / 100);
+  fatReg.saldoRestante = saldoPendente;
+
+  if (saldoPendente <= 0 && vPago > 0) {
+    fatReg.pago = true;
+    fatReg.pagoParcial = false;
+  } else if (saldoPendente > 0) {
+    fatReg.pago = false;
+    fatReg.pagoParcial = vPago > 0;
+  }
 }
 
 // B2: Se a fatura daquele mês já estiver paga ou com pagamento parcial, reabre com saldo pendente
@@ -10225,6 +10511,107 @@ function salvarCompraCartao(dadosOverride) {
     if (typeof alert === 'function' && !dadosOverride) alert('Estorno/crédito só pode ser lançado como compra à vista.');
     return { ok: false, erro: 'Estorno só à vista' };
   }
+  const mesReabrir = faturaMesCompetencia || mesAtual;
+
+  // Modo Edição de compra existente (ADR-007) — nunca lê #cc-edit-id do DOM se dadosOverride foi passado
+  const editIdRaw = dadosOverride ? (dadosOverride.id || null) : (getElVal('cc-edit-id') || null);
+  if (editIdRaw) {
+    const compraOrig = S.comprasCartao.find(x => String(x.id) === String(editIdRaw));
+    if (!compraOrig) {
+      if (typeof alert === 'function' && !dadosOverride) alert('Compra não encontrada para edição.');
+      return { ok: false, erro: 'Compra não encontrada' };
+    }
+
+    const mesesAfetados = new Set();
+    if (compraOrig.mesFatura) mesesAfetados.add(compraOrig.mesFatura);
+    mesesAfetados.add(mesFaturaBase);
+
+    let editarGrupo = false;
+    if (compraOrig.grupoId) {
+      if (typeof dadosOverride?.editarGrupo === 'boolean') {
+        editarGrupo = dadosOverride.editarGrupo;
+      } else if (typeof confirm === 'function' && !dadosOverride) {
+        editarGrupo = confirm(
+          `Esta compra faz parte de um grupo (${compraOrig.parcelado ? 'parcelamento' : 'assinatura'}).\n\nOK = Atualizar TODAS as parcelas/cobranças do grupo.\nCancelar = Atualizar apenas ESTA compra.`
+        );
+      }
+    }
+
+    if (editarGrupo && compraOrig.grupoId) {
+      const itensGrupo = S.comprasCartao
+        .filter(x => x.grupoId === compraOrig.grupoId)
+        .sort((a, b) => (Number(a.parcelaNum || a.mesNum || 1)) - (Number(b.parcelaNum || b.mesNum || 1)));
+      const qtd = itensGrupo.length || 1;
+      const dataNaoAlteradaNoModal = !dadosOverride?.data && _ccEditOriginalData && data === _ccEditOriginalData;
+      const dataBaseGrupo = (dataNaoAlteradaNoModal && itensGrupo[0]?.data) ? itensGrupo[0].data : data;
+      const mesFaturaBaseGrupo = calcularMesFaturaCompra(dataBaseGrupo, diaFechamento, diaVencimento);
+
+      const valorTotalGrupo = (!dadosOverride?.val && compraOrig.parcelado && compraOrig.valTotal && Math.round(val * 100) === Math.round((Number(compraOrig.val) || 0) * 100))
+        ? Number(compraOrig.valTotal)
+        : val;
+      const totalCentavos = Math.round(valorTotalGrupo * 100);
+      const baseCentavos = Math.floor(totalCentavos / qtd);
+      const restoCentavos = totalCentavos - (baseCentavos * qtd);
+
+      itensGrupo.forEach((item, idx) => {
+        if (item.mesFatura) mesesAfetados.add(item.mesFatura);
+        const novoMesFatura = adicionarMesesYM(mesFaturaBaseGrupo, idx);
+        mesesAfetados.add(novoMesFatura);
+        const novaData = adicionarMeses(dataBaseGrupo, idx);
+        const numItem = idx + 1;
+
+        if (item.parcelado) {
+          const centavosDesta = baseCentavos + (numItem === qtd ? restoCentavos : 0);
+          item.val = centavosDesta / 100;
+          item.valTotal = Math.round(valorTotalGrupo * 100) / 100;
+          item.desc = `${desc} (${numItem}/${item.totalParcelas || qtd})`;
+        } else {
+          item.val = Math.round(val * 100) / 100;
+          item.valTotal = item.val;
+          item.desc = (item.assinatura || item.recorrente)
+            ? `${desc} (${numItem}/${item.totalMeses || qtd})`
+            : desc;
+        }
+        item.descOriginal = desc;
+        item.cat = cat;
+        item.data = novaData;
+        item.mesFatura = novoMesFatura;
+      });
+    } else {
+      const sufixoMatch = String(compraOrig.desc || '').match(/\s*(\(\d+\/\d+\))\s*$/);
+      compraOrig.desc = sufixoMatch ? `${desc} ${sufixoMatch[1]}` : desc;
+      compraOrig.descOriginal = desc;
+      compraOrig.val = Math.round(val * 100) / 100;
+      if (!compraOrig.parcelado) compraOrig.valTotal = compraOrig.val;
+      compraOrig.cat = cat;
+      compraOrig.data = data;
+      compraOrig.mesFatura = mesFaturaBase;
+    }
+
+    mesesAfetados.forEach(m => {
+      reconciliarRegistroFatura(cartaoId, m);
+      verificarEReabrirFatura(cartaoId, m);
+    });
+
+    save();
+    _ccEditOriginalData = '';
+    if (typeof document !== 'undefined') {
+      const elEditId = document.getElementById('cc-edit-id');
+      if (elEditId) elEditId.value = '';
+      closeM('m-compra-cartao');
+      render();
+      const modalFatura = document.getElementById('m-fatura-cartao');
+      if (modalFatura && modalFatura.classList.contains('open')) {
+        abrirFaturaCartao(cartaoId, mesReabrir);
+      }
+    }
+
+    if (typeof alert === 'function' && !dadosOverride) {
+      alert(`✏️ Compra atualizada com sucesso no cartão ${cartao.nome}!`);
+    }
+
+    return { ok: true, editado: true, editarGrupo, compra: compraOrig };
+  }
 
   if (isRecorrente) {
     // Fatia 2 (ADR-005): Assinatura / Gasto Fixo no Cartão (default: 24 meses)
@@ -10251,8 +10638,8 @@ function salvarCompraCartao(dadosOverride) {
       const novaCompra = {
         id: Date.now() + i + Math.floor(Math.random() * 1000),
         cartaoId,
-        desc: `${escapeHtml(desc)} (${i}/${qtdMeses})`,
-        descOriginal: escapeHtml(desc),
+        desc: `${desc} (${i}/${qtdMeses})`,
+        descOriginal: desc,
         val: valCheio,
         valTotal: valCheio,
         cat,
@@ -10271,16 +10658,18 @@ function salvarCompraCartao(dadosOverride) {
 
       S.comprasCartao.push(novaCompra);
       comprasCriadas.push(novaCompra);
+      reconciliarRegistroFatura(cartaoId, mesFatura);
       verificarEReabrirFatura(cartaoId, mesFatura);
     }
 
     save();
+    _ccEditOriginalData = '';
     if (typeof document !== 'undefined') {
       closeM('m-compra-cartao');
       render();
       const modalFatura = document.getElementById('m-fatura-cartao');
       if (modalFatura && modalFatura.classList.contains('open')) {
-        abrirFaturaCartao(cartaoId, mesAtual);
+        abrirFaturaCartao(cartaoId, mesReabrir);
       }
     }
 
@@ -10318,8 +10707,8 @@ function salvarCompraCartao(dadosOverride) {
       const novaCompra = {
         id: Date.now() + i + Math.floor(Math.random() * 1000),
         cartaoId,
-        desc: `${escapeHtml(desc)} (${i}/${num})`,
-        descOriginal: escapeHtml(desc),
+        desc: `${desc} (${i}/${num})`,
+        descOriginal: desc,
         val: vParc,
         valTotal: totalCentavos / 100,
         valorTotalEstimado: emAndamento,
@@ -10337,16 +10726,18 @@ function salvarCompraCartao(dadosOverride) {
 
       S.comprasCartao.push(novaCompra);
       comprasCriadas.push(novaCompra);
+      reconciliarRegistroFatura(cartaoId, mesFatura);
       verificarEReabrirFatura(cartaoId, mesFatura);
     }
 
     save();
+    _ccEditOriginalData = '';
     if (typeof document !== 'undefined') {
       closeM('m-compra-cartao');
       render();
       const modalFatura = document.getElementById('m-fatura-cartao');
       if (modalFatura && modalFatura.classList.contains('open')) {
-        abrirFaturaCartao(cartaoId, mesAtual);
+        abrirFaturaCartao(cartaoId, mesReabrir);
       }
     }
 
@@ -10362,7 +10753,7 @@ function salvarCompraCartao(dadosOverride) {
     const novaCompra = {
       id: Date.now() + Math.floor(Math.random() * 1000),
       cartaoId,
-      desc: escapeHtml(desc) + (isEstorno ? ' (estorno)' : ''),
+      desc: desc + (isEstorno ? ' (estorno)' : ''),
       val: (isEstorno ? -1 : 1) * Math.round(val * 100) / 100,
       valTotal: (isEstorno ? -1 : 1) * Math.round(val * 100) / 100,
       estorno: isEstorno,
@@ -10379,15 +10770,17 @@ function salvarCompraCartao(dadosOverride) {
     };
 
     S.comprasCartao.push(novaCompra);
+    reconciliarRegistroFatura(cartaoId, mesFatura);
     verificarEReabrirFatura(cartaoId, mesFatura);
 
     save();
+    _ccEditOriginalData = '';
     if (typeof document !== 'undefined') {
       closeM('m-compra-cartao');
       render();
       const modalFatura = document.getElementById('m-fatura-cartao');
       if (modalFatura && modalFatura.classList.contains('open')) {
-        abrirFaturaCartao(cartaoId, mesAtual);
+        abrirFaturaCartao(cartaoId, mesReabrir);
       }
     }
 
@@ -10402,7 +10795,7 @@ function salvarCompraCartao(dadosOverride) {
 // Fatia 2 (ADR-005): Cancela assinatura recorrente a partir das faturas futuras (> mesAtual)
 function cancelarAssinaturaCartao(compraId) {
   if (!Array.isArray(S.comprasCartao)) return { ok: false, erro: 'Sem compras registradas' };
-  const compra = S.comprasCartao.find(c => c.id === compraId);
+  const compra = S.comprasCartao.find(c => String(c.id) === String(compraId));
   if (!compra) return { ok: false, erro: 'Compra não encontrada' };
   if (!compra.assinatura && !compra.recorrente) return { ok: false, erro: 'Item não é uma assinatura recorrente' };
   if (!compra.grupoId) return { ok: false, erro: 'Assinatura sem grupoId associado' };
@@ -10415,12 +10808,15 @@ function cancelarAssinaturaCartao(compraId) {
   if (!confirma) return { ok: false, cancelado: true };
 
   let canceladas = 0;
+  const mesesAfetados = new Set();
   S.comprasCartao.forEach(c => {
     if (c.grupoId === compra.grupoId && c.mesFatura > mesAtual) {
       c.canceladaAssinatura = true;
+      if (c.mesFatura) mesesAfetados.add(c.mesFatura);
       canceladas++;
     }
   });
+  mesesAfetados.forEach(m => reconciliarRegistroFatura(compra.cartaoId, m));
 
   save();
   if (typeof render === 'function') render();
@@ -10428,7 +10824,7 @@ function cancelarAssinaturaCartao(compraId) {
   if (typeof document !== 'undefined') {
     const modalFatura = document.getElementById('m-fatura-cartao');
     if (modalFatura && modalFatura.classList.contains('open') && compra.cartaoId) {
-      abrirFaturaCartao(compra.cartaoId, mesAtual);
+      abrirFaturaCartao(compra.cartaoId, faturaMesCompetencia || mesAtual);
     }
   }
 
@@ -10442,7 +10838,7 @@ function cancelarAssinaturaCartao(compraId) {
 // Remove compra do cartão
 function excluirCompraCartao(compraId, excluirTodasParam) {
   if (!Array.isArray(S.comprasCartao)) return { ok: false };
-  const compra = S.comprasCartao.find(x => x.id === compraId);
+  const compra = S.comprasCartao.find(x => String(x.id) === String(compraId));
   if (!compra) return { ok: false, erro: 'Compra não encontrada' };
 
   let excluirTodas = false;
@@ -10459,18 +10855,25 @@ function excluirCompraCartao(compraId, excluirTodasParam) {
     if (!confirma) return { ok: false, cancelado: true };
   }
 
+  const mesesAfetados = new Set();
   if (excluirTodas && compra.grupoId) {
+    S.comprasCartao.forEach(x => {
+      if (x.grupoId === compra.grupoId && x.mesFatura) mesesAfetados.add(x.mesFatura);
+    });
     S.comprasCartao = S.comprasCartao.filter(x => x.grupoId !== compra.grupoId);
   } else {
-    S.comprasCartao = S.comprasCartao.filter(x => x.id !== compraId);
+    if (compra.mesFatura) mesesAfetados.add(compra.mesFatura);
+    S.comprasCartao = S.comprasCartao.filter(x => String(x.id) !== String(compraId));
   }
+
+  mesesAfetados.forEach(m => reconciliarRegistroFatura(compra.cartaoId, m));
 
   save();
   render();
 
   const modalFatura = document.getElementById('m-fatura-cartao');
   if (modalFatura && modalFatura.classList.contains('open') && compra.cartaoId) {
-    abrirFaturaCartao(compra.cartaoId, mesAtual);
+    abrirFaturaCartao(compra.cartaoId, faturaMesCompetencia || mesAtual);
   }
   return { ok: true, removidoId: compraId };
 }
@@ -10619,9 +11022,10 @@ function atualizarPreviewPagamentoParcial() {
   const elPrev = document.getElementById('pp-preview-txt');
   if (!elPago || !elPrev || !cartaoAtualId) return;
 
-  const fatura = calcularFaturaMes(cartaoAtualId, mesAtual);
-  const fatReg = (S.faturasCartao || []).find(f => String(f.cartaoId) === String(cartaoAtualId) && f.mes === mesAtual);
-  const valorJaPago = ((fatReg && Number(fatReg.valorPago)) || 0) + valorPagoExternoFatura(fatReg);
+  const mesComp = faturaMesCompetencia || mesAtual;
+  const fatura = calcularFaturaMes(cartaoAtualId, mesComp);
+  const fatReg = (S.faturasCartao || []).find(f => String(f.cartaoId) === String(cartaoAtualId) && f.mes === mesComp);
+  const valorJaPago = ((fatReg && Number(fatReg.valorPago)) || 0) + (typeof valorPagoExternoFatura === 'function' ? valorPagoExternoFatura(fatReg) : 0);
   const saldoBase = Math.max(0, Math.round((fatura.valorTotalFatura - valorJaPago) * 100) / 100);
 
   const valPago = parseFloat(String(elPago.value).replace(',', '.')) || 0;
@@ -10649,7 +11053,7 @@ function atualizarPreviewPagamentoParcial() {
 // 4. Confirmação do pagamento parcial e rolagem do rotativo
 function confirmarPagamentoParcial(dadosOverride) {
   const cid = dadosOverride?.cartaoId || cartaoAtualId;
-  const ym = dadosOverride?.mes ? String(dadosOverride.mes).slice(0, 7) : mesAtual;
+  const ym = dadosOverride?.mes ? String(dadosOverride.mes).slice(0, 7) : (faturaMesCompetencia || mesAtual);
   const fatura = calcularFaturaMes(cid, ym);
   if (!fatura.cartao) return { ok: false, erro: 'Cartão não encontrado' };
 
@@ -10845,7 +11249,7 @@ function abrirModalAbaterCartao(cartaoId, mesYM) {
  */
 function confirmarAbatimentoCartao(dadosOverride) {
   const cid = dadosOverride?.cartaoId || cartaoAtualId;
-  const ym = dadosOverride?.mes ? String(dadosOverride.mes).slice(0, 7) : (dadosOverride?.mesYM ? String(dadosOverride.mesYM).slice(0, 7) : mesAtual);
+  const ym = dadosOverride?.mes ? String(dadosOverride.mes).slice(0, 7) : (dadosOverride?.mesYM ? String(dadosOverride.mesYM).slice(0, 7) : (faturaMesCompetencia || mesAtual));
   const fatura = calcularFaturaMes(cid, ym);
   if (!fatura.cartao) {
     if (typeof alert === 'function' && !dadosOverride) alert('Cartão de crédito não encontrado.');
@@ -11142,6 +11546,8 @@ function anteciparCompraCartao(compraId) {
   compra.adiantada = true;
 
   // B3: Se a fatura destino já estiver paga, aplique a mesma reabertura de B2 (fica saldo pendente)
+  reconciliarRegistroFatura(compra.cartaoId, mesOrig);
+  reconciliarRegistroFatura(compra.cartaoId, destinoMes);
   verificarEReabrirFatura(compra.cartaoId, destinoMes);
 
   save();
@@ -11266,7 +11672,8 @@ async function extrairComImagem(file, tipoDoc){
 
   const text = resultado.text;
   if(!text) throw new Error('Sem resposta da IA nos modelos consultados');
-  return JSON.parse(text);
+  const textLimpo = String(text).replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/i, '').trim();
+  return JSON.parse(textLimpo);
 }
 
 async function lerGastoComIA(){
@@ -11366,36 +11773,13 @@ function addGasto(){
       const dt = adicionarMeses(data, i - 1);
       const mesFatura = mesFaturaBase ? adicionarMesesYM(mesFaturaBase, i - 1) : null;
 
-      S.gastos.push({
-        id: Date.now() + i,
-        grupoId,
-        desc: `${desc} (${i}/${num})`,
-        descOriginal: desc,
-        val: vParc,
-        valTotal: val,
-        cat,
-        titular,
-        tipoDivida,
-        origemDivida,
-        cartaoId: cartaoVinculado ? cartaoVinculado.id : null,
-        mesFatura,
-        parcelado: true,
-        recorrente: false,
-        parcelaNum: i,
-        totalParcelas: num,
-        data: dt,
-        dataOriginal: dt,
-        pago: false,
-        dataPagto: null,
-        adiantada: false
-      });
-
       if (cartaoVinculado && mesFatura) {
+        // Fim da dupla contagem (ADR-007): gastos no cartão vão exclusivamente para S.comprasCartao
         const novaCompra = {
           id: Date.now() + i + Math.floor(Math.random() * 1000),
           cartaoId: cartaoVinculado.id,
-          desc: `${escapeHtml(desc)} (${i}/${num})`,
-          descOriginal: escapeHtml(desc),
+          desc: `${desc} (${i}/${num})`,
+          descOriginal: desc,
           val: vParc,
           valTotal: Math.round(val * 100) / 100,
           cat,
@@ -11410,7 +11794,32 @@ function addGasto(){
           grupoId
         };
         S.comprasCartao.push(novaCompra);
+        reconciliarRegistroFatura(cartaoVinculado.id, mesFatura);
         verificarEReabrirFatura(cartaoVinculado.id, mesFatura);
+      } else {
+        S.gastos.push({
+          id: Date.now() + i,
+          grupoId,
+          desc: `${desc} (${i}/${num})`,
+          descOriginal: desc,
+          val: vParc,
+          valTotal: val,
+          cat,
+          titular,
+          tipoDivida,
+          origemDivida,
+          cartaoId: null,
+          mesFatura,
+          parcelado: true,
+          recorrente: false,
+          parcelaNum: i,
+          totalParcelas: num,
+          data: dt,
+          dataOriginal: dt,
+          pago: false,
+          dataPagto: null,
+          adiantada: false
+        });
       }
     }
   } else if (isRecorrente) {
@@ -11424,6 +11833,40 @@ function addGasto(){
     } else {
       qtdMeses = Math.max(2, parseInt(prazoSel) || 12);
     }
+
+    if (cartaoVinculado) {
+      // Assinatura / recorrente no cartão: grava exclusivamente em S.comprasCartao via salvarCompraCartao
+      salvarCompraCartao({
+        cartaoId: cartaoVinculado.id,
+        desc,
+        val,
+        cat,
+        data,
+        titular,
+        recorrente: true,
+        assinatura: true,
+        mesesRecorrente: qtdMeses
+      });
+      if (typeof registrarNotificacaoFamilia === 'function') {
+        registrarNotificacaoFamilia({
+          tipo: 'financas',
+          titulo: 'Novo Gasto Registrado',
+          texto: `${desc} (${fmt(val)}) por ${titular || 'Família'}`,
+          valor: val,
+          linkTela: 'gastos'
+        });
+      }
+      closeM('m-gasto');
+      if (document.getElementById('g-desc')) document.getElementById('g-desc').value = '';
+      if (document.getElementById('g-val')) document.getElementById('g-val').value = '';
+      if (document.getElementById('g-titular')) document.getElementById('g-titular').value = '';
+      const gOrig = document.getElementById('g-origem-pagamento'); if (gOrig) gOrig.value = 'auto';
+      const gRec = document.getElementById('g-is-recorrente'); if (gRec) gRec.checked = false;
+      const gBlocoRec = document.getElementById('g-bloco-recorrente'); if (gBlocoRec) gBlocoRec.style.display = 'none';
+      const gBlocoCart = document.getElementById('g-bloco-seletor-cartao'); if (gBlocoCart) gBlocoCart.style.display = 'none';
+      return;
+    }
+
     const grupoId = 'rec_' + Date.now() + '_' + Math.random().toString(36).substr(2, 5);
 
     for (let i = 1; i <= qtdMeses; i++) {
@@ -11458,7 +11901,7 @@ function addGasto(){
       const novaCompra = {
         id: Date.now() + Math.floor(Math.random() * 1000),
         cartaoId: cartaoVinculado.id,
-        desc: escapeHtml(desc),
+        desc,
         val: Math.round(val * 100) / 100,
         valTotal: Math.round(val * 100) / 100,
         cat,
@@ -11473,24 +11916,8 @@ function addGasto(){
         grupoId: ''
       };
       S.comprasCartao.push(novaCompra);
+      reconciliarRegistroFatura(cartaoVinculado.id, mesFatura);
       verificarEReabrirFatura(cartaoVinculado.id, mesFatura);
-
-      const novoGastoBase = {
-        id: Date.now(),
-        desc,
-        val,
-        cat,
-        data,
-        titular,
-        cartaoId: cartaoVinculado.id,
-        origemPagamento: 'cartao',
-        mesFatura,
-        parcelado: false,
-        recorrente: false,
-        pago: false,
-        dataPagto: null
-      };
-      S.gastos.push(novoGastoBase);
     } else {
       const novoGastoBase = {
         id: Date.now(),
@@ -11595,7 +12022,7 @@ function addInvestimento(){
   const taxaMensal=parseFloat(document.getElementById('inv-taxa').value) || 0;
   const dataInicio=document.getElementById('inv-data').value || new Date().toISOString().slice(0,10);
   if(!banco||!valorInicial||valorInicial<=0){ alert('Preencha banco e valor aportado.'); return; }
-  S.investimentos.push({id:Date.now(), metaId: metaId ? parseInt(metaId) : null, tipo, banco, valorInicial, taxaMensal, dataInicio, titular});
+  S.investimentos.push({id:Date.now(), metaId: metaId ? String(metaId) : null, tipo, banco, valorInicial, taxaMensal, dataInicio, titular});
   save(); closeM('m-investimento'); render();
   document.getElementById('inv-banco').value=''; document.getElementById('inv-valor').value=''; document.getElementById('inv-taxa').value='';
   if(document.getElementById('inv-titular')) document.getElementById('inv-titular').value='';
@@ -12493,12 +12920,16 @@ function renderMinhaFamilia() {
   const boxNome = document.getElementById('fam-circulo-nome-box');
   if (boxNome && circulo) boxNome.textContent = circulo.nome;
 
+  const infoCod = typeof obterInfoCodigoFamiliaAtual === 'function' ? obterInfoCodigoFamiliaAtual() : { codigo: circulo?.codigoConvite || '', codigoExibicao: docId() };
   const tagCod = document.getElementById('fam-codigo-tag');
-  if (tagCod && circulo) tagCod.textContent = circulo.codigoConvite ? `Código: ${circulo.codigoConvite}` : 'Código Ativo';
+  if (tagCod) tagCod.textContent = infoCod.codigo ? `Código: ${infoCod.codigo}` : 'Código Ativo';
+
+  const famConectado = document.getElementById('fam-codigo-conectado');
+  if (famConectado) famConectado.textContent = infoCod.codigoExibicao;
 
   const conviteCodigo = document.getElementById('familia-codigo-convite-card') || document.getElementById('cv-codigo-txt');
   if (conviteCodigo && circulo) {
-    conviteCodigo.textContent = circulo.codigoConvite || 'FAM-INICIO';
+    conviteCodigo.textContent = infoCod.codigo || circulo.codigoConvite || 'FAM-INICIO';
   }
 
   // Pílulas de simulação de membro ativo
@@ -12819,7 +13250,7 @@ function renderResumo(){
     const classMap = { r: 'prio prio-r', y: 'prio prio-y', g: 'prio prio-g' };
     if($('prio-lista')) {
       $('prio-lista').innerHTML = prios.length
-        ? prios.slice(0,5).map(p => `<div class="${classMap[p.c]}"><p class="prio-tag">${p.tag}</p><p class="prio-name">${p.nome}</p><p class="prio-detail">${p.det}</p></div>`).join('')
+        ? prios.slice(0,5).map(p => `<div class="${classMap[p.c]}"><p class="prio-tag">${escapeHtml(p.tag)}</p><p class="prio-name">${escapeHtml(p.nome)}</p><p class="prio-detail">${escapeHtml(p.det)}</p></div>`).join('')
         : '<p style="font-size:13px;color:var(--muted);">Cadastre gastos e dívidas para ver as prioridades.</p>';
     }
 
@@ -12935,7 +13366,7 @@ function renderReceitas(){
       </div>
       <div style="display:flex;align-items:center;gap:6px;">
         <span class="item-val c-green">${fmt(r.val)}</span>
-        <span class="item-del" onclick="S.receitas=del(S.receitas,${r.id});save();render()">×</span>
+        <span class="item-del" onclick="S.receitas=del(S.receitas,'${escapeHtml(String(r.id))}');save();render()">×</span>
       </div>
     </div>`;
   }).join('') + `<div class="total-row"><span>Total</span><span class="c-green">${fmt(total)}</span></div>`;
@@ -12953,7 +13384,7 @@ function renderGastos(){
   // Coleta compras de cartões ativos na competência do mês para cálculo do breakdown
   const comprasMes = (S.comprasCartao || []).filter(c => {
     if (c.mesFatura !== mesAtual) return false;
-    const cartao = (S.cartoes || []).find(x => x.id === c.cartaoId);
+    const cartao = (S.cartoes || []).find(x => String(x.id) === String(c.cartaoId));
     if (!cartao || cartao.ativo === false) return false;
     if (filtroTitularGasto !== 'todos' && c.titular !== filtroTitularGasto) return false;
     return true;
@@ -13033,8 +13464,8 @@ function renderGastos(){
               </div>
               <div style="display:flex;align-items:center;gap:6px;">
                 <span style="font-weight:600;color:var(--red);">${fmt(g.val)}</span>
-                <button class="status-btn pendente" onclick="togglePagoGasto(${g.id})">✓ Pagar</button>
-                <button class="btn-negociar" onclick="abrirModalNegociarGasto(${g.id})">🤝 Negociar</button>
+                <button class="status-btn pendente" onclick="togglePagoGasto('${escapeHtml(String(g.id))}')">✓ Pagar</button>
+                <button class="btn-negociar" onclick="abrirModalNegociarGasto('${escapeHtml(String(g.id))}')">🤝 Negociar</button>
               </div>
             </div>
           `).join('')}
@@ -13048,7 +13479,7 @@ function renderGastos(){
               </div>
               <div style="display:flex;align-items:center;gap:6px;">
                 <span style="font-weight:600;color:var(--red);">${fmt(f.val)}</span>
-                <button class="status-btn pendente" onclick="abrirFaturaCartao(${f.cartao.id})">👁️ Ver Fatura</button>
+                <button class="status-btn pendente" onclick="abrirFaturaCartao('${escapeHtml(String(f.cartao.id))}')">👁️ Ver Fatura</button>
               </div>
             </div>
           `).join('')}
@@ -13108,7 +13539,7 @@ function renderGastos(){
       </div>
       <div style="display:flex;align-items:center;gap:8px;">
         <span class="item-val ${corVal}" style="font-weight:700;">${fmt(valExibir)}</span>
-        <button class="btn" style="width:auto;padding:5px 10px;font-size:11px;background:rgba(168,85,247,0.2);color:#c084fc;border:1px solid rgba(168,85,247,0.4);" onclick="abrirFaturaCartao(${c.id})">👁️ Ver Fatura</button>
+        <button class="btn" style="width:auto;padding:5px 10px;font-size:11px;background:rgba(168,85,247,0.2);color:#c084fc;border:1px solid rgba(168,85,247,0.4);" onclick="abrirFaturaCartao('${escapeHtml(String(c.id))}')">👁️ Ver Fatura</button>
       </div>
     </div>`;
   }).join('');
@@ -13154,9 +13585,9 @@ function renderGastos(){
     }
 
     // Gastos já migrados para a aba de dívidas não exibem botões de pagar ou negociar para garantir integridade
-    const statusHtml = (g.negociado || g.migradoDivida) ? '' : `<button class="status-btn ${g.pago?'pago':'pendente'}" onclick="togglePagoGasto(${g.id})">${g.pago?'✓ Pago':'⏳ Aberto'}</button>`;
-    const adiantarHtml = (g.parcelado && !g.migradoDivida) ? `<button class="btn-adiantar" onclick="abrirModalAdiantar('${escapeHtml(g.grupoId)}')">⏩ Adiantar</button>` : '';
-    const negociarHtml = (!g.pago && !g.negociado && !g.migradoDivida) ? `<button class="btn-negociar" onclick="abrirModalNegociarGasto(${g.id})">🤝 Negociar</button>` : '';
+    const statusHtml = (g.negociado || g.migradoDivida) ? '' : `<button class="status-btn ${g.pago?'pago':'pendente'}" onclick="togglePagoGasto('${escapeHtml(String(g.id))}')">${g.pago?'✓ Pago':'⏳ Aberto'}</button>`;
+    const adiantarHtml = (g.parcelado && !g.migradoDivida) ? `<button class="btn-adiantar" onclick="abrirModalAdiantar('${escapeHtml(String(g.grupoId || ''))}')">⏩ Adiantar</button>` : '';
+    const negociarHtml = (!g.pago && !g.negociado && !g.migradoDivida) ? `<button class="btn-negociar" onclick="abrirModalNegociarGasto('${escapeHtml(String(g.id))}')">🤝 Negociar</button>` : '';
 
     return `<div class="item-row">
       <div style="flex:1;display:flex;align-items:center;flex-wrap:wrap;gap:4px;">
@@ -13174,7 +13605,7 @@ function renderGastos(){
         ${statusHtml}
         ${adiantarHtml}
         ${negociarHtml}
-        <span class="item-del" onclick="if(confirm('Excluir este gasto?')){delGasto(${g.id});}">×</span>
+        <span class="item-del" onclick="if(confirm('Excluir este gasto?')){delGasto('${escapeHtml(String(g.id))}');}">×</span>
       </div>
     </div>`;
   }).join('');
@@ -13317,7 +13748,7 @@ function renderMetas(){
           return `<div style="background:rgba(0,0,0,0.2);border-radius:6px;padding:8px;margin-bottom:6px;font-size:12px;">
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
               <span style="font-weight:600;">${escapeHtml(inv.banco)} <span style="font-weight:400;color:var(--muted);font-size:11px;">(${tipoStr})</span></span>
-              <span class="item-del" style="font-size:16px;" onclick="if(confirm('Excluir aporte?')){S.investimentos=del(S.investimentos,${inv.id});save();render();}">×</span>
+              <span class="item-del" style="font-size:16px;" onclick="if(confirm('Excluir aporte?')){S.investimentos=del(S.investimentos,'${escapeHtml(String(inv.id))}');save();render();}">×</span>
             </div>
             <div style="display:flex;justify-content:space-between;color:var(--muted);margin-bottom:2px;">
               <span>Investido: ${fmt(inv.valorInicial)}</span>
@@ -13335,7 +13766,7 @@ function renderMetas(){
     return `<div class="card">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
         <span style="font-weight:600;font-size:15px;">${escapeHtml(m.nome)}</span>
-        <span class="item-del" onclick="if(confirm('Excluir esta meta?')){S.metas=del(S.metas,${m.id});save();render()}">×</span>
+        <span class="item-del" onclick="if(confirm('Excluir esta meta?')){S.metas=del(S.metas,'${escapeHtml(String(m.id))}');save();render()}">×</span>
       </div>
       <div class="prog-wrap">
         <div class="prog-row"><span>${fmt(m.atual)} de ${fmt(m.total)}</span><span>${pct}%</span></div>
@@ -13343,7 +13774,7 @@ function renderMetas(){
       </div>
       <p style="font-size:12px;color:var(--muted);margin-top:8px;">Faltam ${fmt(falta)}</p>
       ${aportesHtml}
-      <button class="btn" style="margin-top:12px;padding:8px;font-size:12px;border-color:var(--border);" onclick="abrirModalInvestimento(${m.id})">+ Adicionar Aporte</button>
+      <button class="btn" style="margin-top:12px;padding:8px;font-size:12px;border-color:var(--border);" onclick="abrirModalInvestimento('${escapeHtml(String(m.id))}')">+ Adicionar Aporte</button>
     </div>`;
   }).join('');
 
@@ -13356,7 +13787,7 @@ function renderMetas(){
       return `<div class="card" style="padding:12px;">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
           <span style="font-weight:600;font-size:14px;">${escapeHtml(inv.banco)} <span style="font-weight:400;color:var(--muted);font-size:11px;">(${tipoStr})</span></span>
-          <span class="item-del" style="font-size:18px;" onclick="if(confirm('Excluir aporte?')){S.investimentos=del(S.investimentos,${inv.id});save();render();}">×</span>
+          <span class="item-del" style="font-size:18px;" onclick="if(confirm('Excluir aporte?')){S.investimentos=del(S.investimentos,'${escapeHtml(String(inv.id))}');save();render();}">×</span>
         </div>
         <div style="display:flex;justify-content:space-between;color:var(--muted);font-size:12px;margin-bottom:4px;">
           <span>Investido: ${fmt(inv.valorInicial)}</span>
@@ -13493,7 +13924,8 @@ function renderChat() {
   }
   el.innerHTML = msgsHoje.map(m => {
     const isUser = m.role === 'user';
-    const txt = (m.parts?.[0]?.text || '').replace(/\n/g, '<br>').replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>');
+    const escaped = escapeHtml(m.parts?.[0]?.text || '');
+    const txt = escaped.replace(/\n/g, '<br>').replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>');
     return `<div class="ai-msg ${isUser ? 'ai-user' : 'ai-bot'}">${txt}</div>`;
   }).join('');
   el.scrollTop = 99999;
@@ -13922,14 +14354,14 @@ function registrarGastoComBeneficio(dadosGasto) {
  */
 function estornarBeneficioDeGasto(gastoId) {
   if (!S || !Array.isArray(S.gastos)) return false;
-  const gasto = S.gastos.find(g => g.id === gastoId);
+  const gasto = S.gastos.find(g => String(g.id) === String(gastoId));
   if (!gasto) return false;
 
   const valorBeneficio = Number(gasto.valorPagoBeneficio) || 0;
   const carteiraId = gasto.carteiraBeneficioId;
 
   if (valorBeneficio > 0 && carteiraId && Array.isArray(S.carteirasBeneficio)) {
-    const carteira = S.carteirasBeneficio.find(c => c.id === carteiraId);
+    const carteira = S.carteirasBeneficio.find(c => String(c.id) === String(carteiraId));
     if (carteira) {
       carteira.saldoAtual = Math.round(((Number(carteira.saldoAtual) || 0) + valorBeneficio) * 100) / 100;
 
@@ -15040,7 +15472,7 @@ function confirmarLancamentoCupomFiscal(opcoes = {}) {
 
   // 5. Lançamento Financeiro (Cartão de Crédito ou VA / VR / Salário com Split)
   if (origemFinal === 'cartao' && cartaoIdFinal) {
-    const cartao = (S.cartoes || []).find(c => c.id === cartaoIdFinal);
+    const cartao = (S.cartoes || []).find(c => String(c.id) === String(cartaoIdFinal));
     const mesFatura = cartao
       ? calcularMesFaturaCompra(dataFinal, cartao.diaFechamento, cartao.diaVencimento)
       : mesAtual;
@@ -15049,20 +15481,27 @@ function confirmarLancamentoCupomFiscal(opcoes = {}) {
       id: Date.now(),
       cartaoId: cartaoIdFinal,
       desc: estabFinal,
-      valorTotal: valorFinal,
-      parcelas: 1,
-      parcelaAtual: 1,
-      valorParcela: valorFinal,
-      dataCompra: dataFinal,
+      val: valorFinal,
+      valTotal: valorFinal,
+      cat: catFinal,
+      data: dataFinal,
       mesFatura,
       titular: titularFinal,
-      categoria: catFinal,
+      parcelado: false,
+      parcelaNum: 1,
+      totalParcelas: 1,
+      canceladaAssinatura: false,
+      canceladaNegativacao: false,
+      grupoId: '',
       cupomFiscalId: cupomId,
       hashCupom: hash
     };
     if (!Array.isArray(S.comprasCartao)) S.comprasCartao = [];
     S.comprasCartao.push(compraCartaoCriada);
 
+    if (typeof reconciliarRegistroFatura === 'function') {
+      reconciliarRegistroFatura(cartaoIdFinal, mesFatura);
+    }
     if (typeof verificarEReabrirFatura === 'function') {
       verificarEReabrirFatura(cartaoIdFinal, mesFatura);
     }
@@ -15179,7 +15618,7 @@ function excluirCupomFiscal(cupomId) {
     return { ok: false, motivo: 'perfil_crianca_bloqueado' };
   }
   if (!Array.isArray(S.cuponsFiscais)) return { ok: false };
-  S.cuponsFiscais = S.cuponsFiscais.filter(c => c.id !== cupomId);
+  S.cuponsFiscais = S.cuponsFiscais.filter(c => String(c.id) !== String(cupomId));
   if (typeof save === 'function') save();
   if (typeof render === 'function' && typeof document !== 'undefined') render();
   return { ok: true };
@@ -15592,7 +16031,7 @@ function abrirDetalheCupomFiscal(cupomId) {
     return { ok: false, motivo: 'perfil_crianca_bloqueado' };
   }
 
-  const cupom = (S.cuponsFiscais || []).find(c => c.id === cupomId);
+  const cupom = (S.cuponsFiscais || []).find(c => String(c.id) === String(cupomId));
   if (!cupom) {
     if (typeof alert === 'function') alert('Cupom fiscal não encontrado.');
     return { ok: false, motivo: 'cupom_nao_encontrado' };
@@ -15829,7 +16268,7 @@ function confirmarImportarFaturaModal() {
     const novaCompra = {
       id: Date.now() + idx + Math.floor(Math.random() * 1000),
       cartaoId: cid,
-      desc: escapeHtml(it.desc),
+      desc: String(it.desc || '').trim(),
       val: Math.round(it.val * 100) / 100,
       valTotal: isParc ? Math.round(it.val * it.totalParcelas * 100) / 100 : Math.round(it.val * 100) / 100,
       cat: 'outros',
@@ -16058,9 +16497,10 @@ function calcularTop10GastosDoMes(mesYM) {
   const ym = mesYM ? String(mesYM).slice(0, 7) : mesAtual;
   const mapa = new Map();
 
-  // 1. Gastos avulsos do mês
+  // 1. Gastos avulsos do mês (ignora registros legados espelhados de cartão)
   const gas = (S.gastos || []).filter(g => {
     if (g.negociado || g.canceladaNegativacao) return false;
+    if (g.origemPagamento === 'cartao' || (g.cartaoId && !g.isFaturaCartao)) return false;
     const gMes = (g.mesFatura || g.data || '').slice(0, 7);
     return gMes === ym;
   });
@@ -16308,6 +16748,7 @@ function marcarMensagensComoLidas(membroId) {
 
     if (alterado) {
       save();
+    _ccEditOriginalData = '';
       if (typeof renderMuralInicio === 'function') {
         renderMuralInicio();
       }
@@ -16379,6 +16820,7 @@ function enviarMensagemFamilia(params = {}) {
     adicionarNaFilaSync('mensagens', 'insert', novaMensagem);
 
     save();
+    _ccEditOriginalData = '';
 
     if (typeof document !== 'undefined') {
       renderChatFamiliaModal();
@@ -16417,6 +16859,7 @@ function alternarFixarMensagemFamilia(msgId) {
 
     adicionarNaFilaSync('mensagens', 'update', { id: msg.id, fixada: msg.fixada });
     save();
+    _ccEditOriginalData = '';
 
     if (typeof document !== 'undefined') {
       renderChatFamiliaModal();
@@ -16467,6 +16910,7 @@ function reagirMensagemFamilia(msgId, emoji) {
 
     adicionarNaFilaSync('mensagens', 'update', { id: msg.id, reacoes: msg.reacoes });
     save();
+    _ccEditOriginalData = '';
 
     if (typeof document !== 'undefined') {
       renderChatFamiliaModal();
@@ -16492,6 +16936,7 @@ function excluirMensagemFamilia(msgId) {
     S.mensagensFamilia.splice(idx, 1);
     adicionarNaFilaSync('mensagens', 'delete', { id: msgId });
     save();
+    _ccEditOriginalData = '';
 
     if (typeof document !== 'undefined') {
       renderChatFamiliaModal();
@@ -16662,6 +17107,7 @@ function salvarContatoFamilia(dados = {}) {
     });
 
     save();
+    _ccEditOriginalData = '';
 
     if (typeof document !== 'undefined') {
       renderContatosFamiliaModal();
@@ -16688,6 +17134,7 @@ function excluirContatoFamilia(contatoId) {
     S.contatosFamilia.splice(idx, 1);
     adicionarNaFilaSync('contatos', 'delete', { id: contatoId });
     save();
+    _ccEditOriginalData = '';
 
     if (typeof document !== 'undefined') {
       renderContatosFamiliaModal();
@@ -16704,6 +17151,27 @@ function excluirContatoFamilia(contatoId) {
 // ----------------------------------------------------------------------------
 // INTERFACE & CONTROLADORES DE MODAL (DOM)
 // ----------------------------------------------------------------------------
+
+function sanitizarUrlSegura(url) {
+  const u = String(url || '').trim();
+  if (!u) return '';
+  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(u)) {
+    return u;
+  }
+  if (/["'<>\\\s]/.test(u)) return '';
+  if (typeof URL === 'function') {
+    try {
+      const parsed = new URL(u);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        return parsed.href;
+      }
+      return '';
+    } catch (errUrl) {
+      return '';
+    }
+  }
+  return /^https?:\/\/[^\s"'<>\\]+$/i.test(u) ? u : '';
+}
 
 function renderChatFamiliaModal() {
   if (typeof document === 'undefined') return;
@@ -16727,25 +17195,28 @@ function renderChatFamiliaModal() {
         <div style="font-size:11px; font-weight:800; color:var(--yellow); text-transform:uppercase; margin-bottom:6px; display:flex; align-items:center; gap:4px;">
           <span>📌</span> Recados Fixados no Mural (${fixadas.length})
         </div>
-        ${fixadas.map(f => `
+        ${fixadas.map(f => {
+          const fotoFixadaSegura = sanitizarUrlSegura(f.anexoFotoUrl);
+          return `
           <div class="chat-recado-fixado-card">
             <div style="flex:1;">
               <div style="font-size:11px; font-weight:700; color:var(--text); margin-bottom:2px;">
-                <span style="color:${f.membroCor};">${escapeHtml(f.membroNome)}</span>
+                <span style="color:${escapeHtml(f.membroCor || '#5581E3')};">${escapeHtml(f.membroNome)}</span>
                 <span style="color:var(--muted); font-size:10px; font-weight:normal; margin-left:6px;">${new Date(f.criadoEm).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
               </div>
-              <div style="font-size:12px; color:var(--text);">${f.texto}</div>
-              ${f.anexoFotoUrl ? `
+              <div style="font-size:12px; color:var(--text);">${escapeHtml(f.texto)}</div>
+              ${fotoFixadaSegura ? `
                 <div style="margin-top:6px;">
-                  <img src="${f.anexoFotoUrl}" style="max-height:80px; border-radius:6px; object-fit:cover;"/>
+                  <img src="${escapeHtml(fotoFixadaSegura)}" style="max-height:80px; border-radius:6px; object-fit:cover;"/>
                 </div>
               ` : ''}
             </div>
-            <button type="button" class="btn" style="padding:4px 8px; font-size:11px; flex-shrink:0;" title="Desfixar recado" onclick="alternarFixarMensagemFamilia('${f.id}')">
+            <button type="button" class="btn" style="padding:4px 8px; font-size:11px; flex-shrink:0;" title="Desfixar recado" onclick="alternarFixarMensagemFamilia('${escapeHtml(String(f.id))}')">
               📌 Desfixar
             </button>
           </div>
-        `).join('')}
+        `;
+        }).join('')}
       `;
     }
   }
@@ -16767,28 +17238,29 @@ function renderChatFamiliaModal() {
     const horaFmt = new Date(msg.criadoEm).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     const reacoesKeys = msg.reacoes ? Object.keys(msg.reacoes) : [];
 
+    const fotoMsgSegura = sanitizarUrlSegura(msg.anexoFotoUrl);
     return `
       <div class="chat-msg-row ${souAutor ? 'minha' : ''}">
         ${!souAutor ? `
-          <div style="width:32px; height:32px; border-radius:50%; background:${msg.membroCor || '#5581E3'}; color:#fff; display:flex; align-items:center; justify-content:center; font-size:11px; font-weight:800; flex-shrink:0;">
+          <div style="width:32px; height:32px; border-radius:50%; background:${escapeHtml(msg.membroCor || '#5581E3')}; color:#fff; display:flex; align-items:center; justify-content:center; font-size:11px; font-weight:800; flex-shrink:0;">
             ${escapeHtml(msg.membroIniciais || 'FM')}
           </div>
         ` : ''}
 
         <div class="chat-bubble ${souAutor ? 'chat-bubble-minha' : 'chat-bubble-outra'}">
           ${!souAutor ? `
-            <div style="font-size:11px; font-weight:800; color:${msg.membroCor || 'var(--blue)'}; margin-bottom:3px;">
+            <div style="font-size:11px; font-weight:800; color:${escapeHtml(msg.membroCor || 'var(--blue)')}; margin-bottom:3px;">
               ${escapeHtml(msg.membroNome)}
             </div>
           ` : ''}
 
-          ${msg.anexoFotoUrl ? `
+          ${fotoMsgSegura ? `
             <div style="margin-bottom:6px;">
-              <img src="${msg.anexoFotoUrl}" style="max-width:100%; max-height:220px; border-radius:8px; display:block; cursor:pointer;" onclick="window.open('${msg.anexoFotoUrl}')"/>
+              <img src="${escapeHtml(fotoMsgSegura)}" data-url="${escapeHtml(fotoMsgSegura)}" style="max-width:100%; max-height:220px; border-radius:8px; display:block; cursor:pointer;" onclick="if(this.dataset.url) window.open(this.dataset.url, '_blank', 'noopener,noreferrer')"/>
             </div>
           ` : ''}
 
-          <div>${msg.texto}</div>
+          <div>${escapeHtml(msg.texto)}</div>
 
           <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-top:6px; font-size:10px; opacity:0.85;">
             <div style="display:flex; align-items:center; gap:6px;">
@@ -17018,7 +17490,7 @@ function renderContatosFamiliaModal() {
               </a>
             ` : ''}
 
-            <button type="button" class="btn" style="padding:6px 8px; font-size:11px;" title="Copiar Telefone" onclick="copiarTextoContato('${escapeHtml(c.telefone || c.whatsapp)}')">
+            <button type="button" class="btn" style="padding:6px 8px; font-size:11px;" title="Copiar Telefone" data-texto="${escapeHtml(c.telefone || c.whatsapp || '')}" onclick="copiarTextoContato(this.dataset.texto)">
               📋 Copiar
             </button>
           </div>
@@ -17301,6 +17773,7 @@ function salvarReceitaCulinaria(dados = {}) {
     });
 
     save();
+    _ccEditOriginalData = '';
 
     if (typeof document !== 'undefined') {
       renderRefeicoesFamiliaModal();
@@ -17327,6 +17800,7 @@ function excluirReceitaCulinaria(receitaId) {
     S.receitasCulinarias.splice(idx, 1);
     adicionarNaFilaSync('receitas_culinarias', 'delete', { id: receitaId });
     save();
+    _ccEditOriginalData = '';
 
     if (typeof document !== 'undefined') {
       renderRefeicoesFamiliaModal();
@@ -17415,6 +17889,7 @@ function definirRefeicaoCardapio(params = {}) {
     adicionarNaFilaSync('cardapio_semanal', operacao, refeicaoSlot);
 
     save();
+    _ccEditOriginalData = '';
 
     if (typeof document !== 'undefined') {
       renderRefeicoesFamiliaModal();
@@ -17448,6 +17923,7 @@ function limparRefeicaoCardapio(diaSemana, tipoRefeicao) {
     const removido = S.cardapioSemanal.splice(idx, 1)[0];
     adicionarNaFilaSync('cardapio_semanal', 'delete', { id: removido.id });
     save();
+    _ccEditOriginalData = '';
 
     if (typeof document !== 'undefined') {
       renderRefeicoesFamiliaModal();
@@ -17624,6 +18100,7 @@ function gerarListaComprasDoCardapio(opcoes = {}) {
     });
 
     save();
+    _ccEditOriginalData = '';
 
     if (typeof document !== 'undefined') {
       renderRefeicoesFamiliaModal();
@@ -17747,6 +18224,7 @@ function salvarDocumentoFamilia(dados = {}) {
     }
 
     save();
+    _ccEditOriginalData = '';
 
     if (typeof document !== 'undefined') {
       renderDocumentosFamiliaModal();
@@ -17773,6 +18251,7 @@ function excluirDocumentoFamilia(docId) {
     S.documentosFamilia.splice(idx, 1);
     adicionarNaFilaSync('documentos', 'delete', { id: docId });
     save();
+    _ccEditOriginalData = '';
 
     if (typeof document !== 'undefined') {
       renderDocumentosFamiliaModal();
@@ -17969,6 +18448,7 @@ function salvarItemGradeHoraria(dados = {}) {
     });
 
     save();
+    _ccEditOriginalData = '';
 
     if (typeof document !== 'undefined') {
       renderGradeHorariaModal();
@@ -17995,6 +18475,7 @@ function excluirItemGradeHoraria(itemId) {
     S.gradeHoraria.splice(idx, 1);
     adicionarNaFilaSync('grade_horaria', 'delete', { id: itemId });
     save();
+    _ccEditOriginalData = '';
 
     if (typeof document !== 'undefined') {
       renderGradeHorariaModal();
@@ -18141,7 +18622,7 @@ function renderRefeicoesFamiliaModal(tab = 'cardapio') {
             </div>
           </div>
           <div style="font-size:11px; color:var(--text); background:var(--bg3); padding:6px 8px; border-radius:6px; margin-top:6px;">
-            <strong>Ingredientes (${(r.ingredientes || []).length}):</strong> ${(r.ingredientes || []).map(i => `${i.quantidade || ''} ${i.unidade || ''} ${i.nome}`).join(', ')}
+            <strong>Ingredientes (${(r.ingredientes || []).length}):</strong> ${(r.ingredientes || []).map(i => `${escapeHtml(String(i.quantidade || ''))} ${escapeHtml(String(i.unidade || ''))} ${escapeHtml(String(i.nome || ''))}`).join(', ')}
           </div>
         </div>
       `).join('');
@@ -19630,6 +20111,7 @@ function calcularStatusTetosCategorias(mesYM) {
   return S.tetosCategorias.map(teto => {
     let centavosGastos = 0;
     (S.gastos || []).forEach(g => {
+      if (g.origemPagamento === 'cartao' || (g.cartaoId && !g.isFaturaCartao)) return;
       if (g.cat === teto.categoria && (g.data || '').slice(0, 7) === ym && !g.negociado && !g.canceladaNegativacao && !g.migradoDivida) {
         centavosGastos += Math.round((Number(g.val) || 0) * 100);
       }
@@ -19808,11 +20290,11 @@ function detectarAssinaturasEContasFixas() {
   });
 
   (S.comprasCartao || []).forEach(c => {
-    if ((c.recorrente === true || (c.id && String(c.id).startsWith('crec_'))) && !c.cancelada && !c.canceladaNegativacao) {
+    if ((c.recorrente === true || (c.id && String(c.id).startsWith('crec_'))) && !c.canceladaAssinatura && !c.cancelada && !c.canceladaNegativacao) {
       const chave = c.recorrenteId ? `cartao_rec_${c.recorrenteId}` : `cartao_${c.desc}_${c.val}`;
       if (!vistos.has(chave)) {
         vistos.add(chave);
-        const cartao = (S.cartoes || []).find(x => x.id === c.cartaoId);
+        const cartao = (S.cartoes || []).find(x => String(x.id) === String(c.cartaoId));
         itens.push({
           id: c.id,
           nome: c.desc || 'Assinatura no Cartão',
@@ -20054,7 +20536,7 @@ function renderTetosCategoriasModal() {
             <span style="font-weight:700; font-size:14px;">${escapeHtml(catObj.nome)}</span>
             <span style="margin-left:6px; font-size:10px; font-weight:700; color:${corBadge}; background:rgba(0,0,0,0.15); padding:2px 6px; border-radius:10px;">${textoBadge}</span>
           </div>
-          <button type="button" class="item-del" style="font-size:18px;" onclick="removerTetoCategoriaModal('${t.categoria}')">×</button>
+          <button type="button" class="item-del" style="font-size:18px;" data-categoria="${escapeHtml(t.categoria)}" onclick="removerTetoCategoriaModal(this.dataset.categoria)">×</button>
         </div>
 
         <div class="prog-wrap" style="margin-bottom:6px;">
@@ -20241,11 +20723,149 @@ function fecharModalAssinaturasFixas() {
   if (typeof closeM === 'function') closeM('m-assinaturas-fixas');
 }
 
-// SERVICE WORKER
-if(typeof navigator !== 'undefined' && 'serviceWorker' in navigator){
-  navigator.serviceWorker.register('./sw.js').catch(err => {
+/**
+ * Exporta backup completo do estado da família em arquivo JSON (sem expor apiKey pessoal).
+ */
+function exportarJSON() {
+  try {
+    const copiaSegura = { ...S };
+    delete copiaSegura.apiKey; // Segurança: nunca exportar chave pessoal da IA no backup
+    const jsonStr = JSON.stringify(copiaSegura, null, 2);
+
+    if (typeof Blob !== 'undefined' && typeof document !== 'undefined' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+      const blob = new Blob([jsonStr], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `do-negativo-ao-milhao-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    }
+
+    if (typeof exibirToastNotificacao === 'function') {
+      exibirToastNotificacao('Backup JSON exportado com sucesso!', '💾');
+    }
+    return { ok: true, json: jsonStr };
+  } catch (err) {
+    console.error('Erro ao exportar JSON:', err);
+    if (typeof alert === 'function') alert('Erro ao exportar backup JSON: ' + (err.message || err));
+    return { ok: false, erro: err.message || String(err) };
+  }
+}
+
+let _recarregandoPorAtualizacaoSW = false;
+
+/**
+ * Atualização completa do PWA e sincronização na nuvem sem perder login/sessão (ADR-007).
+ * Nunca limpa localStorage nem IndexedDB.
+ */
+async function atualizarAppCompleto() {
+  try {
+    // 1. Flush de saveTimer pendente antes de buscar estado atualizado
+    if (typeof saveTimer !== 'undefined' && saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+      const idFlush = typeof docId === 'function' ? docId() : null;
+      if (fbDb && idFlush && typeof fbDb.collection === 'function') {
+        const dataToSync = { ...S };
+        delete dataToSync.apiKey;
+        delete dataToSync.membroAtivoId;
+        await fbDb.collection('usuarios').doc(idFlush).set(dataToSync, { merge: true }).catch(err => {
+          console.warn('Aviso ao fazer flush pendente antes da atualização:', err);
+        });
+      }
+    }
+
+    // 2. Sincroniza nuvem -> local preservando S.membroAtivoId e apiKey
+    if (typeof loadFromCloud === 'function') {
+      await loadFromCloud();
+    }
+
+    // 3. Verifica conectividade real antes de invalidar CacheStorage
+    if (typeof fetch === 'function') {
+      try {
+        const ping = await fetch('./manifest.json?t=' + Date.now(), { cache: 'no-store' });
+        if (!ping || !ping.ok) {
+          if (typeof exibirToastNotificacao === 'function') {
+            exibirToastNotificacao('Sem conexão estável. Cache local preservado!', '⚠️');
+          } else if (typeof alert === 'function') {
+            alert('Sem conexão com a internet. Os dados locais foram preservados.');
+          }
+          return { ok: false, offline: true };
+        }
+      } catch (errNet) {
+        console.warn('Sem conectividade real ao verificar atualização:', errNet);
+        if (typeof exibirToastNotificacao === 'function') {
+          exibirToastNotificacao('Você está offline. Cache local preservado!', '📡');
+        } else if (typeof alert === 'function') {
+          alert('Você está offline. Os dados locais foram preservados.');
+        }
+        return { ok: false, offline: true };
+      }
+    }
+
+    // 4. Limpa exclusivamente CacheStorage (preserva localStorage e IndexedDB do Auth!)
+    if (typeof window !== 'undefined' && window.caches && typeof window.caches.keys === 'function') {
+      const cacheKeys = await window.caches.keys();
+      await Promise.all(cacheKeys.map(k => window.caches.delete(k)));
+    }
+
+    // 5. Atualiza Service Worker e força SKIP_WAITING se houver worker aguardando
+    if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && typeof navigator.serviceWorker.getRegistration === 'function') {
+      const reg = await navigator.serviceWorker.getRegistration();
+      if (reg) {
+        if (typeof reg.update === 'function') {
+          await reg.update().catch(errUpd => console.warn('Aviso ao verificar update do SW:', errUpd));
+        }
+        if (reg.waiting && typeof reg.waiting.postMessage === 'function') {
+          _recarregandoPorAtualizacaoSW = true;
+          reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+        }
+      }
+    }
+
+    // 6. Recarrega a página mantendo login intacto
+    if (typeof window !== 'undefined' && window.location && typeof window.location.reload === 'function') {
+      window.location.reload();
+    }
+    return { ok: true };
+  } catch (err) {
+    console.error('Erro em atualizarAppCompleto:', err);
+    if (typeof alert === 'function') alert('Erro ao atualizar aplicativo: ' + (err.message || err));
+    return { ok: false, erro: err.message || String(err) };
+  }
+}
+
+// SERVICE WORKER (Network-First + updateViaCache: 'none')
+if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+  navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).then(reg => {
+    if (reg && typeof reg.addEventListener === 'function') {
+      reg.addEventListener('updatefound', () => {
+        const newWorker = reg.installing;
+        if (!newWorker) return;
+        newWorker.addEventListener('statechange', () => {
+          if (newWorker.state === 'installed' && navigator.serviceWorker.controller) {
+            if (typeof exibirToastNotificacao === 'function') {
+              exibirToastNotificacao('Nova versão disponível! Toque em 🔄 para atualizar.', '✨');
+            }
+          }
+        });
+      });
+    }
+  }).catch(err => {
     console.error('Erro ao registrar Service Worker:', err);
   });
+
+  if (typeof navigator.serviceWorker.addEventListener === 'function') {
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (_recarregandoPorAtualizacaoSW && typeof window !== 'undefined' && window.location) {
+        _recarregandoPorAtualizacaoSW = false;
+        window.location.reload();
+      }
+    });
+  }
 }
 
 // VINCULAÇÃO GLOBAL PARA NAVEGADOR (Resolução de Handlers onclick no HTML)
@@ -20729,6 +21349,8 @@ if (typeof module !== 'undefined' && module.exports) {
     salvarFamiliaId,
     salvarCodigoFamiliaLogin,
     selTag,
+    abrirModalNegociarGasto,
+    atualizarResumoNegociacao,
     salvarNegociacaoGasto,
     confirmarAdiantamento,
     chamarGeminiComFallback,
@@ -21023,6 +21645,9 @@ if (typeof module !== 'undefined' && module.exports) {
     aoAlternarSwitchNotificacoes,
     abrirModalEscolherAvatar,
     // Nova Arquitetura de Contas, Código de Família e Merge
+    tratarErroPermissaoFirestore,
+    obterInfoCodigoFamiliaAtual,
+    garantirCodigoFamiliaSincronizado,
     gerarCodigoFamilia,
     compartilharCodigoFamilia,
     mesclarDadosFamilia,
@@ -21041,6 +21666,18 @@ if (typeof module !== 'undefined' && module.exports) {
     solicitarResetSenhaWhatsApp,
     isUsuarioAlex,
     iniciarNovoChatIA,
+    atualizarAppCompleto,
+    exportarJSON,
+    reconciliarRegistroFatura,
+    sanitizarUrlSegura,
+    abrirModalCompraCartao,
+    salvarCompraCartao,
+    excluirCompraCartao,
+    cancelarAssinaturaCartao,
+    confirmarLancamentoCupomFiscal,
+    addGasto,
+    excluirCartao,
+    salvarCartao,
     AVATARES_ILUSTRADOS_LISTA,
     CORES_PALETA_MEMBRO,
     // Super-App - OCR de Faturas de Cartão, Extratos Bancários e Top 10 Gastos
@@ -21123,7 +21760,18 @@ if (typeof window !== 'undefined') {
   window.selecionarAvatarIlustrado = selecionarAvatarIlustrado;
   window.AVATARES_ILUSTRADOS_LISTA = AVATARES_ILUSTRADOS_LISTA;
   window.CORES_PALETA_MEMBRO = CORES_PALETA_MEMBRO;
+  window.tratarErroPermissaoFirestore = tratarErroPermissaoFirestore;
+  window.obterInfoCodigoFamiliaAtual = obterInfoCodigoFamiliaAtual;
+  window.garantirCodigoFamiliaSincronizado = garantirCodigoFamiliaSincronizado;
   window.gerarCodigoFamilia = gerarCodigoFamilia;
+  window.atualizarAppCompleto = atualizarAppCompleto;
+  window.exportarJSON = exportarJSON;
+  window.reconciliarRegistroFatura = reconciliarRegistroFatura;
+  window.sanitizarUrlSegura = sanitizarUrlSegura;
+  window.abrirModalCompraCartao = abrirModalCompraCartao;
+  window.salvarCompraCartao = salvarCompraCartao;
+  window.excluirCompraCartao = excluirCompraCartao;
+  window.cancelarAssinaturaCartao = cancelarAssinaturaCartao;
   window.compartilharCodigoFamilia = compartilharCodigoFamilia;
   window.mesclarDadosFamilia = mesclarDadosFamilia;
   window.entrarComCodigoFamilia = entrarComCodigoFamilia;

@@ -799,6 +799,9 @@
         <span id="header-avatar-txt">AL</span>
         <span class="member-crown-badge" id="header-avatar-crown">👑</span>
       </div>
+      <button type="button" class="icon-btn-circle" id="btn-header-refresh" onclick="atualizarAppCompleto()" title="Atualizar App e Sincronizar">
+        <span style="font-size:15px;">🔄</span>
+      </button>
       <button type="button" class="icon-btn-circle" id="btn-header-logoff" onclick="fazerLogoffApp()" title="Sair da Conta (Logoff)">
         <span style="font-size:15px;">🚪</span>
       </button>
@@ -1137,7 +1140,7 @@
           <span class="badge" style="background:rgba(16,185,129,0.15);color:var(--green);font-weight:700;" id="fam-sync-badge">Tempo Real Ativo</span>
         </div>
         <p style="font-size:12px;color:var(--muted);margin:0 0 10px;line-height:1.4;">
-          Base sincronizada da família: <strong id="fam-codigo-conectado" style="color:var(--text);">familia-alex-gabi</strong>
+          Base sincronizada da família: <strong id="fam-codigo-conectado" style="color:var(--text);">Carregando...</strong>
         </p>
         <div style="display:flex;gap:8px;">
           <button type="button" class="btn" style="flex:1;margin:0;padding:10px;font-size:12px;font-weight:600;" onclick="syncDrive()">
@@ -2613,8 +2616,9 @@
 <div class="modal-bg" id="m-compra-cartao">
   <div class="modal">
     <span class="modal-close" onclick="closeM('m-compra-cartao')">×</span>
-    <p class="modal-title">🛍️ Nova Compra no Cartão</p>
+    <p class="modal-title" id="cc-modal-title">🛍️ Nova Compra no Cartão</p>
     <input type="hidden" id="cc-cartao-id"/>
+    <input type="hidden" id="cc-edit-id"/>
     <div class="input-row">
       <label>Descrição da compra</label>
       <input type="text" id="cc-desc" placeholder="Ex: Mercado Pão de Açúcar, Farmácia..."/>
@@ -3969,7 +3973,7 @@
         </div>
 
         <!-- Personalizar Tela Inicial (ícone de celular) -->
-        <div class="settings-nav-row" onclick="closeM('m-config-perfil-full'); go('config');" style="display:flex; justify-content:space-between; align-items:center; padding:14px 18px; cursor:pointer; border-bottom:1px solid var(--border2);">
+        <div class="settings-nav-row" onclick="closeM('m-config-perfil-full'); go('explorar');" style="display:flex; justify-content:space-between; align-items:center; padding:14px 18px; cursor:pointer; border-bottom:1px solid var(--border2);">
           <div style="display:flex; align-items:center; gap:12px;">
             <span style="font-size:18px;">📱</span>
             <span style="font-size:14px; font-weight:600; color:var(--text);">Personalizar Tela Inicial</span>

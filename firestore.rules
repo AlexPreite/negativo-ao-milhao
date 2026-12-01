@@ -7,28 +7,73 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    // 1. Mapeamento de contas individuais e vínculo familiar (ADR-006)
-    // Permite leitura e escrita a qualquer usuário autenticado para consulta e vinculação de família
+    function ehAlexTitular() {
+      return estaAutenticado() && (
+        (request.auth.token.email_verified == true && request.auth.token.email in ['alexsander.preite@icloud.com', 'alexpreite@gmail.com']) ||
+        (request.auth.token.phone_number in ['+5511988146347', '5511988146347', '11988146347'])
+      );
+    }
+
+    function ehMembroFamilia(familiaId) {
+      return exists(/databases/$(database)/documents/usuarios/$(familiaId)) &&
+        get(/databases/$(database)/documents/usuarios/$(familiaId)).data.membrosUids is list &&
+        request.auth.uid in get(/databases/$(database)/documents/usuarios/$(familiaId)).data.membrosUids;
+    }
+
+    function temConviteValidoNaConta(familiaId) {
+      return exists(/databases/$(database)/documents/contas/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/contas/$(request.auth.uid)).data.codigoEntradaUsado is string &&
+        exists(/databases/$(database)/documents/codigosFamilia/$(get(/databases/$(database)/documents/contas/$(request.auth.uid)).data.codigoEntradaUsado)) &&
+        get(/databases/$(database)/documents/codigosFamilia/$(get(/databases/$(database)/documents/contas/$(request.auth.uid)).data.codigoEntradaUsado)).data.familiaId == familiaId &&
+        (
+          !(get(/databases/$(database)/documents/codigosFamilia/$(get(/databases/$(database)/documents/contas/$(request.auth.uid)).data.codigoEntradaUsado)).data.expiraEmMs is int) ||
+          request.time.toMillis() < get(/databases/$(database)/documents/codigosFamilia/$(get(/databases/$(database)/documents/contas/$(request.auth.uid)).data.codigoEntradaUsado)).data.expiraEmMs
+        );
+    }
+
+    // 1. Mapeamento de contas individuais e vínculo familiar (ADR-007)
     match /contas/{uid} {
-      allow read, write: if estaAutenticado();
+      allow read, write: if estaAutenticado() && request.auth.uid == uid;
     }
 
     // 2. Códigos de compartilhamento e ingresso na família (FAM-XXXXXX)
-    // Permite leitura e escrita a qualquer usuário autenticado para criar e validar códigos
+    // Códigos são imutáveis após criação (allow update: if false)
     match /codigosFamilia/{codigo} {
-      allow read, write: if estaAutenticado();
+      allow get: if estaAutenticado();
+      allow list: if false;
+      allow create: if estaAutenticado() &&
+        request.resource.data.criadoPor == request.auth.uid &&
+        request.resource.data.familiaId is string &&
+        (
+          request.resource.data.familiaId == request.auth.uid ||
+          (request.resource.data.familiaId == 'familia-alex-gabi' && ehAlexTitular()) ||
+          ehMembroFamilia(request.resource.data.familiaId)
+        );
+      allow update: if false;
+      allow delete: if estaAutenticado() && resource.data.criadoPor == request.auth.uid;
     }
 
-    // 3. Documento compartilhado da família / conta individual e subcoleções (ADR-006)
-    // Concede permissão plena a qualquer usuário autenticado, eliminando erros de permissão
-    // no compartilhamento em tempo real e no ingresso de novos membros
+    // 3. Documento compartilhado da família / conta individual (ADR-007)
     match /usuarios/{familiaId} {
-      allow read, write: if estaAutenticado();
-
-      // Subcoleções aninhadas (se houver)
-      match /{document=**} {
-        allow read, write: if estaAutenticado();
-      }
+      allow get: if estaAutenticado() && (
+        resource == null ||
+        familiaId == request.auth.uid ||
+        (resource.data.membrosUids is list && request.auth.uid in resource.data.membrosUids) ||
+        (familiaId == 'familia-alex-gabi' && ehAlexTitular()) ||
+        temConviteValidoNaConta(familiaId)
+      );
+      allow list: if false;
+      allow write: if estaAutenticado() && (
+        (resource == null && familiaId == request.auth.uid) ||
+        familiaId == request.auth.uid ||
+        (resource != null && resource.data.membrosUids is list && request.auth.uid in resource.data.membrosUids) ||
+        (familiaId == 'familia-alex-gabi' && ehAlexTitular()) ||
+        (
+          temConviteValidoNaConta(familiaId) &&
+          request.auth.uid in request.resource.data.membrosUids &&
+          (resource == null || !(resource.data.membrosUids is list) || request.resource.data.membrosUids.hasAll(resource.data.membrosUids))
+        )
+      );
     }
   }
 }

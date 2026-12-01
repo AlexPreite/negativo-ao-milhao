@@ -1001,7 +1001,7 @@ test('extrairComImagem e chamarGeminiVisionCupom utilizam MODELOS_GEMINI_COMPROV
     assert.strictEqual(fatura.valorTotalFatura, 180.50, 'Fatura calculada para o cartão Agi deve refletir o valor');
   });
 
-  test('addGasto() com origem "cartao" vincula automaticamente a S.comprasCartao e reflete na fatura do cartão Agi', () => {
+  test('addGasto() com origem "cartao" vincula exclusivamente a S.comprasCartao (sem dupla contagem) e reflete na fatura do cartão Agi', () => {
     context.S.cartoes = [
       { id: 'agi', nome: 'Agi', limite: 5000, diaFechamento: 20, diaVencimento: 27, ativo: true }
     ];
@@ -1009,11 +1009,14 @@ test('extrairComImagem e chamarGeminiVisionCupom utilizam MODELOS_GEMINI_COMPROV
     context.S.comprasCartao = [];
     context.S.faturasCartao = [];
 
+    const hojeYM = new Date().toISOString().slice(0, 7);
+    const dataAtual10 = `${hojeYM}-10`;
+
     // Mock dos inputs de #m-gasto
     domMock.getElementById('g-titular').value = 'Alexsander';
     domMock.getElementById('g-desc').value = 'Mercado Semanal';
     domMock.getElementById('g-val').value = '250.00';
-    domMock.getElementById('g-data').value = '2026-10-10';
+    domMock.getElementById('g-data').value = dataAtual10;
     domMock.getElementById('g-is-parcelado').checked = false;
     domMock.getElementById('g-is-recorrente').checked = false;
     domMock.getElementById('g-origem-pagamento').value = 'cartao';
@@ -1021,16 +1024,16 @@ test('extrairComImagem e chamarGeminiVisionCupom utilizam MODELOS_GEMINI_COMPROV
 
     context.addGasto();
 
-    assert.strictEqual(context.S.gastos.length, 1, 'Deve registrar o gasto em S.gastos');
-    assert.strictEqual(context.S.comprasCartao.length, 1, 'Deve espelhar a compra em S.comprasCartao');
+    assert.strictEqual(context.S.gastos.length, 0, 'Não deve duplicar gasto de cartão em S.gastos (fim da dupla contagem)');
+    assert.strictEqual(context.S.comprasCartao.length, 1, 'Deve registrar a compra exclusivamente em S.comprasCartao');
     assert.strictEqual(String(context.S.comprasCartao[0].cartaoId), 'agi', 'cartaoId em comprasCartao deve ser agi');
     assert.strictEqual(context.S.comprasCartao[0].val, 250);
 
-    const faturaAgi = context.calcularFaturaMes('agi', '2026-10');
+    const faturaAgi = context.calcularFaturaMes('agi', hojeYM);
     assert.strictEqual(faturaAgi.valorTotalFatura, 250, 'Fatura do cartão Agi deve refletir exatamente o valor lançado no modal de gastos');
   });
 
-  test('addGasto() parcelado no cartão Agi gera as parcelas sequenciais em S.comprasCartao', () => {
+  test('addGasto() parcelado no cartão Agi gera as parcelas sequenciais em S.comprasCartao sem duplicar em S.gastos', () => {
     context.S.cartoes = [
       { id: 'agi', nome: 'Agi', limite: 5000, diaFechamento: 20, diaVencimento: 27, ativo: true }
     ];
@@ -1038,10 +1041,15 @@ test('extrairComImagem e chamarGeminiVisionCupom utilizam MODELOS_GEMINI_COMPROV
     context.S.comprasCartao = [];
     context.S.faturasCartao = [];
 
+    const hojeYM = new Date().toISOString().slice(0, 7);
+    const mes1 = hojeYM;
+    const mes2 = context.adicionarMesesYM(hojeYM, 1);
+    const mes3 = context.adicionarMesesYM(hojeYM, 2);
+
     domMock.getElementById('g-titular').value = 'Alexsander';
     domMock.getElementById('g-desc').value = 'Smartphone';
     domMock.getElementById('g-val').value = '900.00';
-    domMock.getElementById('g-data').value = '2026-10-10';
+    domMock.getElementById('g-data').value = `${hojeYM}-10`;
     domMock.getElementById('g-is-parcelado').checked = true;
     domMock.getElementById('g-num-parcelas').value = '3';
     domMock.getElementById('g-origem-pagamento').value = 'cartao';
@@ -1050,19 +1058,20 @@ test('extrairComImagem e chamarGeminiVisionCupom utilizam MODELOS_GEMINI_COMPROV
 
     context.addGasto();
 
+    assert.strictEqual(context.S.gastos.length, 0, 'Não deve duplicar parcelas de cartão em S.gastos');
     assert.strictEqual(context.S.comprasCartao.length, 3, 'Deve gerar exatamente 3 parcelas em S.comprasCartao');
-    assert.strictEqual(context.S.comprasCartao[0].mesFatura, '2026-10');
-    assert.strictEqual(context.S.comprasCartao[1].mesFatura, '2026-11');
-    assert.strictEqual(context.S.comprasCartao[2].mesFatura, '2026-12');
+    assert.strictEqual(context.S.comprasCartao[0].mesFatura, mes1);
+    assert.strictEqual(context.S.comprasCartao[1].mesFatura, mes2);
+    assert.strictEqual(context.S.comprasCartao[2].mesFatura, mes3);
     assert.strictEqual(context.S.comprasCartao[0].val, 300);
 
-    const faturaOut = context.calcularFaturaMes('agi', '2026-10');
-    assert.strictEqual(faturaOut.valorTotalFatura, 300, 'Fatura de Outubro deve ter parcela 1/3');
+    const faturaMes1 = context.calcularFaturaMes('agi', mes1);
+    assert.strictEqual(faturaMes1.valorTotalFatura, 300, 'Fatura do mês 1 deve ter parcela 1/3');
 
-    // Ao liquidar a fatura de Outubro, a fatura de Novembro contém estritamente a parcela 2/3 (R$ 300) sem rotativo
-    context.S.faturasCartao = [{ cartaoId: 'agi', mes: '2026-10', pago: true, fechada: true }];
-    const faturaNov = context.calcularFaturaMes('agi', '2026-11');
-    assert.strictEqual(faturaNov.valorTotalFatura, 300, 'Fatura de Novembro deve ter parcela 2/3');
+    // Ao liquidar a fatura do mês 1, a fatura do mês 2 contém estritamente a parcela 2/3 (R$ 300) sem rotativo
+    context.S.faturasCartao = [{ cartaoId: 'agi', mes: mes1, pago: true, fechada: true }];
+    const faturaMes2 = context.calcularFaturaMes('agi', mes2);
+    assert.strictEqual(faturaMes2.valorTotalFatura, 300, 'Fatura do mês 2 deve ter parcela 2/3');
   });
 
   test('Compras realizadas após o dia de fechamento caem na fatura da competência seguinte', () => {
@@ -1387,6 +1396,8 @@ test('extrairComImagem e chamarGeminiVisionCupom utilizam MODELOS_GEMINI_COMPROV
       const docFam = mockUsuariosDb['fam_doc_compartilhado_123'];
       assert.strictEqual(docFam.gastos.length, 2, 'Gastos de Alex e Gabi devem estar mesclados');
       assert.ok(docFam.membrosUids.includes('uid_gabi_hibrido'), 'membrosUids deve conter o UID da Gabi');
+      assert.strictEqual(docFam.codigoEntradaUsado, undefined, 'Nunca deve persistir codigoEntradaUsado em usuarios/{familiaId}');
+      assert.strictEqual(mockContasDb['uid_gabi_hibrido'].codigoEntradaUsado, 'FAM-HIBRIDO1', 'Deve registrar codigoEntradaUsado em contas/{uid}');
       passedTests++;
       console.log('  ✅ [PASS] entrarComCodigoFamilia() resolve via codigosFamilia, mescla dados e preserva identidade');
     } catch (err) {
@@ -1482,6 +1493,270 @@ test('extrairComImagem e chamarGeminiVisionCupom utilizam MODELOS_GEMINI_COMPROV
     assert.strictEqual(context.S.membroAtivoId, 'uid_gabi_local', 'S.membroAtivoId deve continuar sendo o membro local deste aparelho');
     assert.strictEqual(mockLocalStorage.getItem('dnm_meu_membro_id'), 'uid_gabi_local', 'dnm_meu_membro_id deve ser preservado');
     assert.strictEqual(context.S.gastos.length, 1, 'Dados da nuvem devem ser atualizados via snapshot');
+  });
+
+  // ----------------------------------------------------
+  // 13. TESTES ADR-007: CÓDIGO UNIFICADO, PWA REFRESH, CRUD CARTÕES & EXPORT
+  // ----------------------------------------------------
+  console.log('\n13. Verificação ADR-007 (Código Unificado, PWA Refresh, CRUD Cartões & Export):');
+
+  test('Unificação de S.codigoFamilia: garantirCodigoFamiliaSincronizado(false) reutiliza código ativo e (true) regenera', () => {
+    context.S.codigoFamilia = '';
+    context.S.codigoFamiliaExpiraEm = '';
+    context.S.circulos = [{ id: 'circ_1', nome: 'Nossa Família', codigoConvite: '', expiraEm: '' }];
+    context.S.circuloAtivoId = 'circ_1';
+
+    const primeiro = context.garantirCodigoFamiliaSincronizado(false);
+    assert.ok(primeiro && primeiro.codigo.startsWith('FAM-'), 'Deve gerar código FAM-XXXXXX na primeira vez');
+    assert.strictEqual(context.S.codigoFamilia, primeiro.codigo, 'S.codigoFamilia deve armazenar o código canônico');
+
+    const segundo = context.garantirCodigoFamiliaSincronizado(false);
+    assert.strictEqual(segundo.codigo, primeiro.codigo, 'Não deve sobrescrever código ativo válido ao abrir modal');
+
+    const info = context.obterInfoCodigoFamiliaAtual();
+    assert.strictEqual(info.codigo, primeiro.codigo, 'obterInfoCodigoFamiliaAtual() deve retornar o código canônico');
+    assert.strictEqual(info.ativoValido, true);
+
+    const regenerado = context.garantirCodigoFamiliaSincronizado(true);
+    assert.ok(regenerado.codigo.startsWith('FAM-'));
+    assert.strictEqual(context.S.codigoFamilia, regenerado.codigo, 'S.codigoFamilia deve atualizar quando regenerado explicitamente');
+  });
+
+  await (async () => {
+    totalTests++;
+    const origFetch = context.fetch;
+    try {
+      context.fetch = async () => ({ ok: true });
+      mockLocalStorage.setItem('dnm_sessao_ativa', 'true');
+      mockLocalStorage.setItem('dnm_familia_id', 'familia-alex-gabi');
+      mockLocalStorage.setItem('dnm_meu_membro_id', 'uid_alex_123');
+      mockLocalStorage.setItem('dnm_key', 'chave-gemini-secreta');
+
+      const res = await context.atualizarAppCompleto();
+      assert.strictEqual(res.ok, true, 'atualizarAppCompleto() deve concluir com sucesso');
+      assert.strictEqual(mockLocalStorage.getItem('dnm_sessao_ativa'), 'true', 'Nunca deve apagar dnm_sessao_ativa');
+      assert.strictEqual(mockLocalStorage.getItem('dnm_familia_id'), 'familia-alex-gabi', 'Nunca deve apagar dnm_familia_id');
+      assert.strictEqual(mockLocalStorage.getItem('dnm_meu_membro_id'), 'uid_alex_123', 'Nunca deve apagar dnm_meu_membro_id');
+      assert.strictEqual(mockLocalStorage.getItem('dnm_key'), 'chave-gemini-secreta', 'Nunca deve apagar dnm_key');
+
+      passedTests++;
+      console.log('  ✅ [PASS] atualizarAppCompleto() sincroniza sem apagar localStorage de sessão');
+    } catch (err) {
+      console.error('  ❌ [FAIL] atualizarAppCompleto() sincroniza sem apagar localStorage de sessão');
+      console.error('     Erro:', err.message);
+      throw err;
+    } finally {
+      context.fetch = origFetch;
+    }
+  })();
+
+  test('salvarCompraCartao() modo edição e excluirCompraCartao() funcionam com ID numérico passado como string', () => {
+    const hojeYM = new Date().toISOString().slice(0, 7);
+    context.S.cartoes = [{ id: 101, nome: 'Nubank', limite: 4000, diaFechamento: 20, diaVencimento: 27, ativo: true }];
+    context.S.comprasCartao = [];
+    context.S.faturasCartao = [];
+
+    const criada = context.salvarCompraCartao({
+      cartaoId: 101,
+      desc: 'Notebook',
+      val: 1000,
+      data: `${hojeYM}-05`,
+      parcelado: true,
+      parcelas: 2
+    });
+    assert.strictEqual(criada.ok, true);
+    assert.strictEqual(context.S.comprasCartao.length, 2);
+
+    const idPrimeiraStr = String(criada.comprasCriadas[0].id);
+    const editada = context.salvarCompraCartao({
+      id: idPrimeiraStr,
+      cartaoId: 101,
+      desc: 'Notebook Pro',
+      val: 1200,
+      data: `${hojeYM}-05`,
+      editarGrupo: true
+    });
+    assert.strictEqual(editada.ok, true);
+    assert.strictEqual(context.S.comprasCartao[0].val, 600, 'Parcela 1 recalculada em centavos após edição');
+    assert.strictEqual(context.S.comprasCartao[1].val, 600, 'Parcela 2 recalculada em centavos após edição');
+    assert.ok(context.S.comprasCartao[0].desc.includes('Notebook Pro'));
+
+    const excl = context.excluirCompraCartao(idPrimeiraStr, false);
+    assert.strictEqual(excl.ok, true, 'excluirCompraCartao() deve aceitar ID numérico passado como string');
+    assert.strictEqual(context.S.comprasCartao.length, 1);
+  });
+
+  test('confirmarLancamentoCupomFiscal() grava campos canônicos val, data e cat no cartão', () => {
+    const hojeYM = new Date().toISOString().slice(0, 7);
+    context.S.cartoes = [{ id: 202, nome: 'Inter', limite: 3000, diaFechamento: 20, diaVencimento: 27, ativo: true }];
+    context.S.comprasCartao = [];
+    context.S.cuponsFiscais = [];
+
+    const res = context.confirmarLancamentoCupomFiscal({
+      rascunhoOverride: {
+        id: 'cupom_teste_adr007',
+        estabelecimento: 'Farmácia Central',
+        valorTotal: 89.90,
+        data: `${hojeYM}-08`,
+        categoriaSugerida: 'saude'
+      },
+      origemPagamento: 'cartao',
+      cartaoId: '202',
+      forcarDuplicado: true
+    });
+
+    assert.strictEqual(res.ok, true);
+    assert.strictEqual(context.S.comprasCartao.length, 1);
+    const cp = context.S.comprasCartao[0];
+    assert.strictEqual(cp.val, 89.90, 'Campo canônico val deve estar preenchido');
+    assert.strictEqual(cp.data, `${hojeYM}-08`, 'Campo canônico data deve estar preenchido');
+    assert.strictEqual(cp.cat, 'saude', 'Campo canônico cat deve estar preenchido');
+    assert.strictEqual(context.calcularFaturaMes('202', hojeYM).valorTotalFatura, 89.90);
+  });
+
+  test('exportarJSON() gera JSON válido sem vazar apiKey pessoal', () => {
+    context.S.apiKey = 'AIzaSy-SEGREDO-TESTE';
+    const res = context.exportarJSON();
+    assert.strictEqual(res.ok, true, 'exportarJSON() deve retornar ok: true');
+    const parsed = JSON.parse(res.json);
+    assert.strictEqual(parsed.apiKey, undefined, 'JSON exportado nunca deve conter apiKey');
+  });
+
+  test('isUsuarioAlex() rejeita bypass por substring (atacante+alexpreite@gmail.com e telefone parcial)', () => {
+    assert.strictEqual(context.isUsuarioAlex({ email: 'alexsander.preite@icloud.com' }), true);
+    assert.strictEqual(context.isUsuarioAlex({ email: 'atacante+alexpreite@gmail.com' }), false, 'Não deve aceitar substring alexpreite');
+    assert.strictEqual(context.isUsuarioAlex({ email: 'outro@gmail.com', phoneNumber: '+5521988146347' }), false, 'Não deve aceitar bypass por substring de telefone');
+  });
+
+  test('addGasto() recorrente com origem "cartao" grava exclusivamente em S.comprasCartao sem duplicar em S.gastos', () => {
+    const hojeYM = new Date().toISOString().slice(0, 7);
+    context.S.cartoes = [{ id: 'agi', nome: 'Agi', limite: 5000, diaFechamento: 20, diaVencimento: 27, ativo: true }];
+    context.S.gastos = [];
+    context.S.comprasCartao = [];
+    context.S.faturasCartao = [];
+
+    domMock.getElementById('g-titular').value = 'Alexsander';
+    domMock.getElementById('g-desc').value = 'Netflix';
+    domMock.getElementById('g-val').value = '55.90';
+    domMock.getElementById('g-data').value = `${hojeYM}-05`;
+    domMock.getElementById('g-is-parcelado').checked = false;
+    domMock.getElementById('g-is-recorrente').checked = true;
+    domMock.getElementById('g-prazo-recorrente').value = '12';
+    domMock.getElementById('g-origem-pagamento').value = 'cartao';
+    domMock.getElementById('g-cartao-id').value = 'agi';
+
+    context.addGasto();
+
+    assert.strictEqual(context.S.gastos.length, 0, 'Não deve gravar assinatura do cartão em S.gastos');
+    assert.strictEqual(context.S.comprasCartao.length, 12, 'Deve gerar 12 cobranças recorrentes em S.comprasCartao');
+    assert.strictEqual(context.S.comprasCartao[0].assinatura, true);
+    assert.strictEqual(context.S.comprasCartao[0].val, 55.90);
+  });
+
+  test('Edição de parcela única no cartão preserva val da parcela e edição de grupo a partir da 2ª parcela preserva data base', () => {
+    const hojeYM = new Date().toISOString().slice(0, 7);
+    const mes2 = context.adicionarMesesYM(hojeYM, 1);
+    context.S.cartoes = [{ id: 'nubank', nome: 'Nubank', limite: 5000, diaFechamento: 20, diaVencimento: 27, ativo: true }];
+    context.S.comprasCartao = [];
+    context.S.faturasCartao = [];
+
+    const criada = context.salvarCompraCartao({
+      cartaoId: 'nubank',
+      desc: 'TV Sala',
+      val: 1200,
+      data: `${hojeYM}-05`,
+      parcelado: true,
+      parcelas: 12
+    });
+    assert.strictEqual(criada.ok, true);
+    const segunda = criada.comprasCriadas[1];
+
+    // Abre modal na 2ª parcela e verifica que cc-val recebe 100 (parcela) e não 1200 (valTotal)
+    context.abrirModalCompraCartao('nubank', String(segunda.id));
+    assert.strictEqual(Number(domMock.getElementById('cc-val').value), 100, 'Modal deve preencher com val da parcela individual (100)');
+
+    // Edita apenas a 2ª parcela mantendo val=100
+    const resSingle = context.salvarCompraCartao({
+      id: String(segunda.id),
+      cartaoId: 'nubank',
+      desc: 'TV Sala Ajustada',
+      val: 100,
+      data: segunda.data,
+      editarGrupo: false
+    });
+    assert.strictEqual(resSingle.ok, true);
+    assert.strictEqual(segunda.val, 100, 'Parcela editada individualmente deve permanecer 100');
+    assert.strictEqual(criada.comprasCriadas[0].mesFatura, hojeYM, '1ª parcela permanece na competência original');
+    assert.strictEqual(segunda.mesFatura, mes2, '2ª parcela permanece na competência original');
+
+    // Edita todo o grupo a partir da 2ª parcela sem alterar data no DOM -> deve manter 1ª parcela em hojeYM
+    context.abrirModalCompraCartao('nubank', String(segunda.id));
+    domMock.getElementById('cc-desc').value = 'TV Sala Grupo';
+    const resGrupo = context.salvarCompraCartao({
+      id: String(segunda.id),
+      cartaoId: 'nubank',
+      desc: 'TV Sala Grupo',
+      editarGrupo: true
+    });
+    assert.strictEqual(resGrupo.ok, true);
+    assert.strictEqual(criada.comprasCriadas[0].mesFatura, hojeYM, 'Edição em grupo a partir da 2ª parcela não deve deslocar 1ª parcela para frente');
+    assert.strictEqual(criada.comprasCriadas[0].val, 100, 'Valor total do grupo preservado (12x100 = 1200)');
+  });
+
+  test('abrirModalNegociarGasto() e salvarNegociacaoGasto() funcionam com ID numérico passado como string', () => {
+    const hojeYM = new Date().toISOString().slice(0, 7);
+    context.S.gastos = [
+      { id: 998877, desc: 'Conta Luz Atrasada', val: 300, data: `${hojeYM}-01`, pago: false }
+    ];
+    context.S.dividas = [];
+
+    context.abrirModalNegociarGasto('998877');
+    domMock.getElementById('neg-entrada').value = '0';
+    domMock.getElementById('neg-parcelas').value = '3';
+    domMock.getElementById('neg-valor-total').value = '300';
+    domMock.getElementById('neg-primeiro-vencimento').value = `${context.adicionarMesesYM(hojeYM, 1)}-10`;
+
+    context.salvarNegociacaoGasto();
+    assert.strictEqual(context.S.gastos[0].negociado, true, 'Gasto com ID numérico deve ser marcado como negociado via string');
+    assert.strictEqual(context.S.gastos.length, 4, 'Deve gerar 3 parcelas do acordo em S.gastos');
+    assert.ok(context.S.gastos[1].desc.includes('Acordo:'), 'Parcelas geradas devem ter prefixo Acordo:');
+  });
+
+  test('sanitizarUrlSegura() bloqueia payloads XSS e aceita apenas https/http e data:image base64 válido', () => {
+    assert.strictEqual(context.sanitizarUrlSegura('javascript:alert(1)'), '');
+    assert.strictEqual(context.sanitizarUrlSegura("https://exemplo.com/a.jpg' onclick='alert(1)"), '');
+    assert.strictEqual(context.sanitizarUrlSegura('data:text/html,<script>alert(1)</script>'), '');
+    assert.strictEqual(context.sanitizarUrlSegura('https://exemplo.com/foto.png'), 'https://exemplo.com/foto.png');
+    assert.strictEqual(context.sanitizarUrlSegura('data:image/png;base64,iVBORw0KGgo='), 'data:image/png;base64,iVBORw0KGgo=');
+  });
+
+  test('addGasto() recorrente no cartão com #cc-edit-id sujo no DOM cria nova assinatura sem sobrescrever compra existente', () => {
+    const hojeYM = new Date().toISOString().slice(0, 7);
+    context.S.cartoes = [{ id: 'agi', nome: 'Agi', limite: 5000, diaFechamento: 20, diaVencimento: 27, ativo: true }];
+    context.S.comprasCartao = [
+      { id: 'compra_existente_1', cartaoId: 'agi', desc: 'Compra Original', val: 99, mesFatura: hojeYM, data: `${hojeYM}-02` }
+    ];
+    context.S.gastos = [];
+
+    // Simula #cc-edit-id sujo no DOM de uma edição anterior
+    domMock.getElementById('cc-edit-id').value = 'compra_existente_1';
+
+    domMock.getElementById('g-titular').value = 'Alexsander';
+    domMock.getElementById('g-desc').value = 'Spotify';
+    domMock.getElementById('g-val').value = '21.90';
+    domMock.getElementById('g-data').value = `${hojeYM}-05`;
+    domMock.getElementById('g-is-parcelado').checked = false;
+    domMock.getElementById('g-is-recorrente').checked = true;
+    domMock.getElementById('g-prazo-recorrente').value = '12';
+    domMock.getElementById('g-origem-pagamento').value = 'cartao';
+    domMock.getElementById('g-cartao-id').value = 'agi';
+
+    context.addGasto();
+
+    assert.strictEqual(context.S.comprasCartao[0].desc, 'Compra Original', 'Compra existente não pode ser sobrescrita');
+    assert.strictEqual(context.S.comprasCartao[0].val, 99, 'Valor da compra existente deve permanecer intacto');
+    assert.strictEqual(context.S.comprasCartao.length, 13, 'Deve adicionar 12 cobranças da nova assinatura além da compra existente');
+    assert.strictEqual(domMock.getElementById('g-is-recorrente').checked, false, 'Checkbox g-is-recorrente deve ser resetado');
   });
 
   console.log('\n====================================================');
