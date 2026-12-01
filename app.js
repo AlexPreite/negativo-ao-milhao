@@ -2511,7 +2511,7 @@ function converterListaEmGasto(listaId, dadosOverride = {}) {
   registrarNotificacaoFamilia({
     tipo: 'financas',
     titulo: 'Compras Lançadas no Orçamento',
-    texto: `${descFinal} (${fmt(valorFinal)}) por ${titularFinal}`,
+    texto: `${descFinal} (${fmtReal(valorFinal)}) por ${titularFinal}`,
     valor: valorFinal,
     linkTela: 'gastos'
   });
@@ -6004,7 +6004,32 @@ function loadState(overrideState){
   processarInadimplencia60Dias();
 }
 
-const fmt = v => 'R$ '+Number(v).toLocaleString('pt-BR',{minimumFractionDigits:2,maximumFractionDigits:2});
+const fmtReal = v => 'R$ ' + Number(v || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+const fmt = v => {
+  if (typeof S !== 'undefined' && S?.preferenciasNotificacao?.ocultarValores === true) {
+    return 'R$ •••••';
+  }
+  return fmtReal(v);
+};
+
+function atualizarIconeModoDiscrecao() {
+  if (typeof document === 'undefined') return;
+  const ic = document.getElementById('discricao-icon');
+  const btn = document.getElementById('btn-modo-discricao');
+  const oculto = Boolean(S?.preferenciasNotificacao?.ocultarValores);
+  if (ic) ic.textContent = oculto ? '🙈' : '👁️';
+  if (btn) btn.title = oculto ? 'Modo Discrição Ativo (Toque para revelar)' : 'Modo Discrição (Ocultar Valores)';
+}
+
+function alternarModoDiscrecao() {
+  if (!S.preferenciasNotificacao) S.preferenciasNotificacao = {};
+  S.preferenciasNotificacao.ocultarValores = !S.preferenciasNotificacao.ocultarValores;
+  atualizarIconeModoDiscrecao();
+  if (typeof save === 'function') save();
+  if (typeof render === 'function') render();
+  return S.preferenciasNotificacao.ocultarValores;
+}
 
 // FIREBASE INTEGRATION
 // 1. Crie um projeto em https://console.firebase.google.com
@@ -11851,7 +11876,7 @@ function addGasto(){
         registrarNotificacaoFamilia({
           tipo: 'financas',
           titulo: 'Novo Gasto Registrado',
-          texto: `${desc} (${fmt(val)}) por ${titular || 'Família'}`,
+          texto: `${desc} (${fmtReal(val)}) por ${titular || 'Família'}`,
           valor: val,
           linkTela: 'gastos'
         });
@@ -11940,7 +11965,7 @@ function addGasto(){
   registrarNotificacaoFamilia({
     tipo: 'financas',
     titulo: 'Novo Gasto Registrado',
-    texto: `${desc} (${fmt(val)}) por ${titular || 'Família'}`,
+    texto: `${desc} (${fmtReal(val)}) por ${titular || 'Família'}`,
     valor: val,
     linkTela: 'gastos'
   });
@@ -13090,6 +13115,376 @@ function render(){
   renderConfig();
 }
 
+// ============================================================================
+// BENCHMARK V3 (SEÇÃO 4): COTA DIÁRIA, DIAS DE FÔLEGO, SIMULADOR, PROJEÇÃO 6M E ALERTAS
+// ============================================================================
+
+/**
+ * Calcula a cota diária livre do ciclo atual e os dias de fôlego financeiro (Age of Money / Reserva).
+ * Cálculos monetários realizados em centavos inteiros.
+ */
+function calcularCotaDiariaCaixaEDiasFolego(dataRefOverride) {
+  const t = typeof calcTotais === 'function' ? calcTotais() : { totalRec: 0, totalGas: 0, totalInv: 0, saldoAnterior: 0, saldoDisp: 0 };
+  const caixaLivreVal = t.saldoDisp !== undefined
+    ? Number(t.saldoDisp) || 0
+    : ((Number(t.totalRec) || 0) + (Number(t.saldoAnterior) || 0) - (Number(t.totalGas) || 0) - (Number(t.totalInv) || 0));
+  const caixaLivreCentavos = Math.round(caixaLivreVal * 100);
+  const gasCentavos = Math.round((Number(t.totalGas) || 0) * 100);
+  const caixaLivre = caixaLivreCentavos / 100;
+
+  const hoje = dataRefOverride ? new Date(dataRefOverride + 'T00:00:00') : new Date();
+  const hojeDia = hoje.getDate();
+  const ano = hoje.getFullYear();
+  const mesIdx = hoje.getMonth();
+  const diaCiclo = Math.min(28, Math.max(1, Number(S?.configOrcamento?.diaInicioCiclo) || 1));
+
+  let diasRestantesCiclo = 1;
+  if (diaCiclo === 1) {
+    const ultimoDiaMes = new Date(ano, mesIdx + 1, 0).getDate();
+    diasRestantesCiclo = Math.max(1, ultimoDiaMes - hojeDia + 1);
+  } else {
+    const proxCiclo = hojeDia < diaCiclo
+      ? new Date(ano, mesIdx, diaCiclo)
+      : new Date(ano, mesIdx + 1, diaCiclo);
+    const hojeLimpo = new Date(ano, mesIdx, hojeDia);
+    diasRestantesCiclo = Math.max(1, Math.round((proxCiclo.getTime() - hojeLimpo.getTime()) / 86400000));
+  }
+
+  const cotaDiariaCentavos = caixaLivreCentavos > 0
+    ? Math.floor(caixaLivreCentavos / diasRestantesCiclo)
+    : 0;
+  const cotaDiariaLivre = cotaDiariaCentavos / 100;
+
+  let totalInvestCentavos = 0;
+  (S.investimentos || []).forEach(inv => {
+    const valInv = typeof valorAtualInvestimento === 'function'
+      ? valorAtualInvestimento(inv)
+      : (Number(inv.valorInicial) || 0);
+    totalInvestCentavos += Math.round((Number(valInv) || 0) * 100);
+  });
+  const totalInvestimentos = totalInvestCentavos / 100;
+
+  const reservaTotalCentavos = Math.max(0, caixaLivreCentavos) + totalInvestCentavos;
+  const diasDecorridos = Math.max(1, hojeDia);
+  const mediaDiariaCentavos = gasCentavos > 0 ? Math.round(gasCentavos / diasDecorridos) : 0;
+  const mediaGastoDiarioEssencial = mediaDiariaCentavos / 100;
+
+  let diasDeFolego = 0;
+  if (mediaDiariaCentavos > 0) {
+    diasDeFolego = Math.floor(reservaTotalCentavos / mediaDiariaCentavos);
+  } else if (reservaTotalCentavos > 0) {
+    diasDeFolego = 999;
+  }
+
+  return {
+    caixaLivre,
+    diasRestantesCiclo,
+    cotaDiariaLivre,
+    diasDeFolego,
+    totalInvestimentos,
+    mediaGastoDiarioEssencial
+  };
+}
+
+/**
+ * Simula o impacto de uma nova compra no caixa livre, teto da categoria e limite do cartão.
+ */
+function simularPossoComprar({ valor, cat = 'nao_planejado', cartaoId = null, parcelas = 1 } = {}) {
+  const valCentavos = Math.round((Number(valor) || 0) * 100);
+  if (valCentavos <= 0) {
+    return {
+      aprovado: false,
+      nivel: 'vermelho',
+      resumo: 'Informe um valor maior que zero para simular.',
+      detalhes: []
+    };
+  }
+
+  const valNum = valCentavos / 100;
+  const qtdParc = Math.max(1, parseInt(parcelas, 10) || 1);
+  const valMensalCentavos = Math.ceil(valCentavos / qtdParc);
+  const valMensal = valMensalCentavos / 100;
+
+  const cotaInfo = calcularCotaDiariaCaixaEDiasFolego();
+  const detalhes = [];
+  let aprovado = true;
+  let nivel = 'verde';
+
+  // 1. Impacto no Caixa / Orçamento mensal
+  if (!cartaoId) {
+    detalhes.push(`Caixa livre atual: ${fmt(cotaInfo.caixaLivre)} • Compra à vista: ${fmt(valNum)}.`);
+    if (valNum > cotaInfo.caixaLivre) {
+      aprovado = false;
+      nivel = 'vermelho';
+      detalhes.push('⚠️ O valor supera o caixa livre disponível no ciclo.');
+    } else if (cotaInfo.cotaDiariaLivre > 0 && valNum > cotaInfo.cotaDiariaLivre * 3) {
+      nivel = 'amarelo';
+      detalhes.push(`⏳ Consome mais de 3 dias da sua cota diária (${fmt(cotaInfo.cotaDiariaLivre)}/dia).`);
+    }
+  } else {
+    const cartao = (S.cartoes || []).find(c => String(c.id) === String(cartaoId));
+    if (cartao) {
+      const lim = typeof calcularLimiteCartao === 'function'
+        ? calcularLimiteCartao(cartao.id, mesAtual)
+        : { configurado: false, limiteDisponivel: 0 };
+      if (lim.configurado) {
+        const limiteDisp = Math.max(0, Number(lim.limiteDisponivel) || 0);
+        detalhes.push(`Cartão ${cartao.nome}: limite disponível ${fmt(limiteDisp)}.`);
+        if (valNum > limiteDisp) {
+          aprovado = false;
+          nivel = 'vermelho';
+          detalhes.push(`🚫 Ultrapassa o limite disponível do cartão ${cartao.nome} (${fmt(limiteDisp)}).`);
+        }
+      }
+    }
+    detalhes.push(`Parcela mensal estimada: ${qtdParc}x de ${fmt(valMensal)}.`);
+    if (valMensal > cotaInfo.caixaLivre) {
+      if (cotaInfo.caixaLivre <= 0) {
+        aprovado = false;
+        nivel = 'vermelho';
+        detalhes.push('⚠️ Caixa livre zerado ou negativo neste ciclo.');
+      } else if (nivel === 'verde') {
+        nivel = 'amarelo';
+        detalhes.push('⚠️ A parcela mensal pressiona o caixa livre atual.');
+      }
+    }
+  }
+
+  // 2. Impacto no Teto da Categoria
+  if (typeof calcularStatusTetosCategorias === 'function') {
+    const tetos = calcularStatusTetosCategorias(mesAtual);
+    const tetoCat = tetos.find(t => t.categoria === cat);
+    if (tetoCat && tetoCat.limiteMensal > 0) {
+      const novoGasto = Math.round((tetoCat.gastoAtual + valMensal) * 100) / 100;
+      const novoPct = Math.round((novoGasto / tetoCat.limiteMensal) * 100);
+      const nomeCat = typeof getNomeCategoria === 'function' ? getNomeCategoria(cat) : cat;
+      detalhes.push(`Teto de ${nomeCat}: iria para ${novoPct}% (${fmt(novoGasto)} de ${fmt(tetoCat.limiteMensal)}).`);
+      if (novoPct > 100) {
+        aprovado = false;
+        nivel = 'vermelho';
+      } else if (novoPct >= 80 && nivel === 'verde') {
+        nivel = 'amarelo';
+      }
+    }
+  }
+
+  const resumo = nivel === 'verde'
+    ? `✅ Pode comprar! Cabe no orçamento sem estourar sua margem.`
+    : nivel === 'amarelo'
+      ? `🟡 Dá para comprar com cautela: reduz sua folga ou aproxima do teto.`
+      : `🔴 Melhor segurar esta compra agora: impacta o caixa, teto ou limite.`;
+
+  return { aprovado, nivel, resumo, detalhes };
+}
+
+function abrirSimuladorPossoComprarNoAgente() {
+  if (typeof go === 'function') go('agente');
+  if (typeof document !== 'undefined') {
+    const inp = document.getElementById('ai-input');
+    if (inp) {
+      inp.value = 'Posso comprar algo de R$ ';
+      inp.focus();
+    }
+  }
+}
+
+/**
+ * Soma compras parceladas, assinaturas ativas e anuidades nos próximos N meses (padrão 6 meses).
+ */
+function calcularProjecaoFaturasFuturas(meses = 6) {
+  const qtd = Math.max(1, parseInt(meses, 10) || 6);
+  const listaMeses = [];
+  let totalCentavos = 0;
+
+  for (let i = 0; i < qtd; i++) {
+    const ym = adicionarMesesYM(mesAtual, i);
+    let mesCentavos = 0;
+
+    (S.cartoes || []).filter(c => c && c.ativo !== false && !c.negativado).forEach(c => {
+      const fatReg = (S.faturasCartao || []).find(f => String(f.cartaoId) === String(c.id) && f.mes === ym);
+      if (fatReg && fatReg.pago === true) return;
+      const f = typeof calcularFaturaMes === 'function' ? calcularFaturaMes(c.id, ym) : { valorTotalFatura: 0 };
+      const pagoMes = fatReg
+        ? ((Number(fatReg.valorPago) || 0) + (typeof valorPagoExternoFatura === 'function' ? valorPagoExternoFatura(fatReg) : 0))
+        : 0;
+      const saldoPendenteCentavos = Math.max(0, Math.round(((Number(f.valorTotalFatura) || 0) - pagoMes) * 100));
+      mesCentavos += saldoPendenteCentavos;
+    });
+
+    totalCentavos += mesCentavos;
+    listaMeses.push({
+      mesYM: ym,
+      label: typeof mesLabel === 'function' ? mesLabel(ym) : ym,
+      valor: mesCentavos / 100,
+      valorCentavos: mesCentavos
+    });
+  }
+
+  return {
+    meses: listaMeses,
+    totalComprometido: totalCentavos / 100
+  };
+}
+
+/**
+ * Gera até 3 alertas financeiros proativos sem custo de IA:
+ * 1) Fatura atual >= 25% acima da média dos últimos 3 meses
+ * 2) Cartão vencendo nos próximos 5 dias com fatura em aberto > R$ 0
+ * 3) Categoria >= 80% do teto configurado
+ */
+function gerarAlertasFinanceirosProativos(dataRefOverride) {
+  const alertas = [];
+  const hoje = dataRefOverride ? new Date(dataRefOverride + 'T00:00:00') : new Date();
+  const hojeLimpo = new Date(hoje.getFullYear(), hoje.getMonth(), hoje.getDate());
+  const [anoMes, numMes] = String(mesAtual || hoje.toISOString().slice(0, 7)).split('-').map(Number);
+
+  // 1 e 2: Anomalia de fatura e vencimento próximo
+  (S.cartoes || []).filter(c => c && c.ativo !== false && !c.negativado).forEach(c => {
+    const fatAtual = typeof calcularFaturaMes === 'function' ? calcularFaturaMes(c.id, mesAtual) : { valorTotalFatura: 0 };
+    const fatReg = (S.faturasCartao || []).find(f => String(f.cartaoId) === String(c.id) && f.mes === mesAtual);
+
+    // Anomalia >= 25% acima da média dos últimos 3 meses
+    let somaHistCentavos = 0;
+    let qtdHist = 0;
+    for (let k = 1; k <= 3; k++) {
+      const ymAnt = adicionarMesesYM(mesAtual, -k);
+      const fAnt = typeof calcularFaturaMes === 'function' ? calcularFaturaMes(c.id, ymAnt) : { valorTotalFatura: 0 };
+      if (fAnt.valorTotalFatura > 0) {
+        somaHistCentavos += Math.round(fAnt.valorTotalFatura * 100);
+        qtdHist++;
+      }
+    }
+    if (qtdHist > 0) {
+      const media = (somaHistCentavos / qtdHist) / 100;
+      if (fatAtual.valorTotalFatura >= media * 1.25 && fatAtual.valorTotalFatura > 0) {
+        const pctAcima = Math.round(((fatAtual.valorTotalFatura - media) / media) * 100);
+        alertas.push({
+          tipo: 'anomalia_fatura',
+          nivel: 'alerta',
+          titulo: `📈 Fatura ${c.nome} ${pctAcima}% acima da média`,
+          texto: `Atual: ${fmt(fatAtual.valorTotalFatura)} vs média recente de ${fmt(media)}.`
+        });
+      }
+    }
+
+    // Vencimento nos próximos 5 dias com saldo em aberto > R$ 0
+    const diaVenc = Math.min(28, Math.max(1, Number(c.diaVencimento) || 10));
+    const dataVenc = new Date(anoMes, numMes - 1, diaVenc);
+    const diffDias = Math.round((dataVenc.getTime() - hojeLimpo.getTime()) / 86400000);
+    const valorPago = (fatReg && Number(fatReg.valorPago)) || 0;
+    const saldoAberto = Math.max(0, Math.round((fatAtual.valorTotalFatura - valorPago) * 100) / 100);
+    if (diffDias >= 0 && diffDias <= 5 && !(fatReg && fatReg.pago) && saldoAberto > 0) {
+      alertas.push({
+        tipo: 'vencimento_proximo',
+        nivel: 'urgente',
+        titulo: `⏰ ${c.nome} vence ${diffDias === 0 ? 'hoje' : `em ${diffDias} dia(s)`}`,
+        texto: `Saldo em aberto de ${fmt(saldoAberto)} (dia ${diaVenc}).`
+      });
+    }
+  });
+
+  // 3: Categorias >= 80% do teto
+  if (typeof calcularStatusTetosCategorias === 'function') {
+    const tetos = calcularStatusTetosCategorias(mesAtual);
+    tetos.filter(t => t.percentual >= 80).forEach(t => {
+      const nomeCat = typeof getNomeCategoria === 'function' ? getNomeCategoria(t.categoria) : t.categoria;
+      alertas.push({
+        tipo: 'teto_categoria',
+        nivel: t.percentual >= 100 ? 'urgente' : 'alerta',
+        titulo: `${t.percentual >= 100 ? '🔴' : '🟡'} Teto de ${nomeCat} em ${t.percentual}%`,
+        texto: `Gasto atual: ${fmt(t.gastoAtual)} de ${fmt(t.limiteMensal)}.`
+      });
+    });
+  }
+
+  return alertas.slice(0, 3);
+}
+
+function renderCotaDiariaEAlertasResumo() {
+  if (typeof document === 'undefined') return;
+  const elCota = document.getElementById('card-cota-diaria-folego');
+  if (elCota) {
+    const info = calcularCotaDiariaCaixaEDiasFolego();
+    const folegoTxt = info.diasDeFolego >= 999 ? '999+ dias' : `${info.diasDeFolego} dias`;
+    elCota.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+        <div style="flex:1;min-width:130px;">
+          <p class="card-label" style="margin-bottom:2px;">💰 Cota Diária Livre Hoje</p>
+          <p style="font-size:20px;font-weight:800;color:${info.cotaDiariaLivre > 0 ? 'var(--green)' : 'var(--red)'};margin:0;">${fmt(info.cotaDiariaLivre)}<span style="font-size:11px;font-weight:500;color:var(--muted);">/dia</span></p>
+          <p style="font-size:11px;color:var(--muted);margin:2px 0 0;">${info.diasRestantesCiclo} dia(s) até o próximo ciclo</p>
+        </div>
+        <div style="flex:1;min-width:120px;border-left:1px solid var(--border);padding-left:12px;">
+          <p class="card-label" style="margin-bottom:2px;">🛡️ Dias de Fôlego</p>
+          <p style="font-size:20px;font-weight:800;color:var(--primary);margin:0;">${escapeHtml(folegoTxt)}</p>
+          <p style="font-size:11px;color:var(--muted);margin:2px 0 0;">Caixa + reserva atual</p>
+        </div>
+        <div>
+          <button type="button" class="btn btn-primary" style="margin:0;padding:8px 12px;font-size:12px;font-weight:700;width:auto;" onclick="abrirSimuladorPossoComprarNoAgente()">🤔 Posso comprar?</button>
+        </div>
+      </div>
+    `;
+  }
+
+  const elAlertas = document.getElementById('card-alertas-proativos');
+  if (elAlertas) {
+    const alertas = gerarAlertasFinanceirosProativos();
+    if (!alertas.length) {
+      elAlertas.style.display = 'none';
+      elAlertas.innerHTML = '';
+    } else {
+      elAlertas.style.display = 'block';
+      elAlertas.innerHTML = `
+        <p class="card-label" style="margin-bottom:8px;">🔔 Alertas Proativos</p>
+        <div style="display:flex;flex-direction:column;gap:6px;">
+          ${alertas.map(a => `
+            <div style="background:${a.nivel === 'urgente' ? 'rgba(239,68,68,0.12)' : 'rgba(234,179,8,0.12)'};border:1px solid ${a.nivel === 'urgente' ? 'rgba(239,68,68,0.35)' : 'rgba(234,179,8,0.35)'};border-radius:8px;padding:8px 10px;">
+              <div style="font-size:12px;font-weight:700;color:var(--text);">${escapeHtml(a.titulo)}</div>
+              <div style="font-size:11px;color:var(--muted);margin-top:2px;">${escapeHtml(a.texto)}</div>
+            </div>
+          `).join('')}
+        </div>
+      `;
+    }
+  }
+}
+
+function renderProjecaoFaturasFuturas() {
+  if (typeof document === 'undefined') return;
+  const el = document.getElementById('card-projecao-faturas-6m');
+  if (!el) return;
+
+  const proj = calcularProjecaoFaturasFuturas(6);
+  const maxVal = Math.max(1, ...proj.meses.map(m => m.valor));
+
+  if (proj.totalComprometido <= 0) {
+    el.style.display = 'none';
+    el.innerHTML = '';
+    return;
+  }
+
+  el.style.display = 'block';
+  el.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+      <p class="card-label" style="margin:0;">💳 Faturas Comprometidas (6 meses)</p>
+      <span style="font-size:13px;font-weight:800;color:var(--red);">${fmt(proj.totalComprometido)}</span>
+    </div>
+    <div style="display:flex;flex-direction:column;gap:6px;">
+      ${proj.meses.map(m => {
+        const pct = Math.min(100, Math.round((m.valor / maxVal) * 100));
+        return `
+          <div style="display:flex;align-items:center;gap:8px;font-size:11px;">
+            <span style="width:74px;color:var(--muted);flex-shrink:0;">${escapeHtml(m.label)}</span>
+            <div style="flex:1;height:8px;background:var(--bg3);border-radius:4px;overflow:hidden;">
+              <div style="width:${pct}%;height:100%;background:linear-gradient(90deg,var(--primary),#c084fc);border-radius:4px;"></div>
+            </div>
+            <span style="width:82px;text-align:right;font-weight:700;color:var(--text);flex-shrink:0;">${fmt(m.valor)}</span>
+          </div>
+        `;
+      }).join('')}
+    </div>
+  `;
+}
+
 function renderResumo(){
   const $=id=>document.getElementById(id);
   
@@ -13276,6 +13671,10 @@ function renderResumo(){
     }
   }
 
+  // Atualiza ícone de discrição, cota diária, fôlego e alertas proativos
+  if (typeof atualizarIconeModoDiscrecao === 'function') atualizarIconeModoDiscrecao();
+  if (typeof renderCotaDiariaEAlertasResumo === 'function') renderCotaDiariaEAlertasResumo();
+
   // Renderiza gráfico
   renderChart();
 
@@ -13340,7 +13739,7 @@ function renderChart() {
         tooltip: { mode: 'index', intersect: false, callbacks: { label: (ctx) => ctx.dataset.label + ': ' + fmt(ctx.parsed.y) } }
       },
       scales: {
-        y: { beginAtZero: true, grid: { color: 'rgba(255,255,255,0.05)' }, ticks: { callback: (v) => 'R$' + (v>=1000 ? (v/1000)+'k' : v) } },
+        y: { beginAtZero: true, grid: { color: 'rgba(255,255,255,0.05)' }, ticks: { callback: (v) => (typeof S !== 'undefined' && S?.preferenciasNotificacao?.ocultarValores === true) ? 'R$ •••' : ('R$' + (v>=1000 ? (v/1000)+'k' : v)) } },
         x: { grid: { display: false } }
       }
     }
@@ -13376,6 +13775,7 @@ function renderGastos(){
   if (typeof document === 'undefined' || !document.getElementById) return;
   renderFiltroTitulares('filtro-titular-gastos', filtroTitularGasto, 'setFiltroTitularGasto');
   renderCartoesTopo();
+  if (typeof renderProjecaoFaturasFuturas === 'function') renderProjecaoFaturasFuturas();
   renderBeneficiosTopo();
   const t=calcTotais();
   const bd=document.getElementById('breakdown-gastos');
@@ -13815,12 +14215,12 @@ function buildCtx(){
 
 SITUAÇÃO FINANCEIRA DO MÊS (${mesLabel(mesAtual)}):
 - Membros da família / Titulares: ${titulares.join(', ') || 'Família'}
-- Receita mensal: ${fmt(t.totalRec)}${S.receitas.length?' ('+S.receitas.map(r=>`${r.desc}${r.titular?' ['+r.titular+']':''}: ${fmt(r.val)}`).join(', ')+')':''}
-- Gastos totais: ${fmt(t.totalGas)} | Fixos: ${fmt(t.gasRec)} | Lazer: ${fmt(t.gasLaz)} | Imprevistos: ${fmt(t.gasNP)} | Viagem: ${fmt(t.gasVg)}
-${inad.length ? `- INADIMPLÊNCIA / CONTAS ATRASADAS de meses anteriores: ${fmt(inad.reduce((s,g)=>s+g.val,0))} (${inad.map(g=>`${g.desc} - ${fmt(g.val)}`).join(', ')})\n` : ''}- Saldo disponível: ${fmt(t.saldoDisp)}
-- Total em dívidas cadastradas: ${fmt(t.totalDiv)} | Custo juros: ${fmt(t.custoJuros)}/mês = ${fmt(t.custoJuros*12)}/ano
-${sorted.length?'- Dívidas (maior juro primeiro):\n'+sorted.map((d,i)=>`  ${i+1}. ${d.credor}${d.titular?' ['+d.titular+']':''}: ${fmt(d.saldo)} — ${d.juros}%/mês — ${d.tipo}${d.parcela?' — parcela '+fmt(d.parcela):''}`).join('\n'):''}
-${S.metas.length?'- Metas: '+S.metas.map(m=>`${m.nome}: ${fmt(m.atual)} de ${fmt(m.total)}`).join(', '):''}
+- Receita mensal: ${fmtReal(t.totalRec)}${S.receitas.length?' ('+S.receitas.map(r=>`${r.desc}${r.titular?' ['+r.titular+']':''}: ${fmtReal(r.val)}`).join(', ')+')':''}
+- Gastos totais: ${fmtReal(t.totalGas)} | Fixos: ${fmtReal(t.gasRec)} | Lazer: ${fmtReal(t.gasLaz)} | Imprevistos: ${fmtReal(t.gasNP)} | Viagem: ${fmtReal(t.gasVg)}
+${inad.length ? `- INADIMPLÊNCIA / CONTAS ATRASADAS de meses anteriores: ${fmtReal(inad.reduce((s,g)=>s+g.val,0))} (${inad.map(g=>`${g.desc} - ${fmtReal(g.val)}`).join(', ')})\n` : ''}- Saldo disponível: ${fmtReal(t.saldoDisp)}
+- Total em dívidas cadastradas: ${fmtReal(t.totalDiv)} | Custo juros: ${fmtReal(t.custoJuros)}/mês = ${fmtReal(t.custoJuros*12)}/ano
+${sorted.length?'- Dívidas (maior juro primeiro):\n'+sorted.map((d,i)=>`  ${i+1}. ${d.credor}${d.titular?' ['+d.titular+']':''}: ${fmtReal(d.saldo)} — ${d.juros}%/mês — ${d.tipo}${d.parcela?' — parcela '+fmtReal(d.parcela):''}`).join('\n'):''}
+${S.metas.length?'- Metas: '+S.metas.map(m=>`${m.nome}: ${fmtReal(m.atual)} de ${fmtReal(m.total)}`).join(', '):''}
 
 CONTEXTO: Gestão financeira familiar. Renda extra anual: 13° salário (dez), PLR (set e fev), possível bônus semestral. Objetivo: sair do vermelho, quitar inadimplências e parcelamentos, chegar a R$100k e depois R$1 milhão.
 
@@ -13835,6 +14235,237 @@ async function ask(q) {
   const el = document.getElementById('ai-input');
   if (el) el.value = q;
   await sendMsg();
+}
+
+const _norteLancamentosPendentes = {};
+
+/**
+ * Parser determinístico em linguagem natural para lançamentos financeiros e simulações "Posso comprar?".
+ */
+function interpretarLancamentoNatural(texto) {
+  const raw = String(texto || '').trim();
+  const lower = raw.toLowerCase();
+  const hoje = new Date().toISOString().slice(0, 10);
+
+  const isPossoComprar = /(?:posso\s+comprar|d[aá]\s+pra\s+comprar|cabe\s+no\s+or[çc]amento)/i.test(lower);
+  const isReceita = !isPossoComprar && /\b(?:recebi|ganhei|entrou|caiu|depositei)\b/i.test(lower);
+  const isGasto = !isPossoComprar && !isReceita && /\b(?:gastei|paguei|comprei|passei|lance|lan[çc]ar|anote|anotar)\b/i.test(lower);
+
+  if (!isPossoComprar && !isReceita && !isGasto) {
+    return { reconhecido: false };
+  }
+
+  // Extrai parcelas primeiro (ex: 3x, em 6 parcelas, em 3 vezes) e remove do texto para não confundir com o valor
+  const parcMatch = lower.match(/(\d{1,2})\s*x\b|em\s+(\d{1,2})\s+(?:parcelas?|vezes)\b/i);
+  const parcelas = parcMatch ? Math.min(48, Math.max(1, parseInt(parcMatch[1] || parcMatch[2], 10) || 1)) : 1;
+  const textoSemParcelas = raw.replace(/(\d{1,2})\s*x\b(?:\s+de\b)?|em\s+(\d{1,2})\s+(?:parcelas?|vezes)\b(?:\s+de\b)?/gi, ' ');
+
+  // Prioriza R$ explícito antes de buscar números soltos (evita capturar "99" em "no 99 R$ 35")
+  const rsMatch = textoSemParcelas.match(/r\$\s*([\d.,]+)/i);
+  const soltoMatch = !rsMatch
+    ? textoSemParcelas.match(/(?:^|\s)(\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?|\d+(?:[.,]\d{1,2})?)(?=\s|$|reais|no\s|na\s|em\s|de\s)/i)
+    : null;
+  let valor = 0;
+  const numBruto = (rsMatch ? rsMatch[1] : (soltoMatch ? soltoMatch[1] : '')).trim();
+  if (numBruto) {
+    let numStr = numBruto;
+    if (/^\d{1,3}(\.\d{3})+$/.test(numStr)) {
+      numStr = numStr.replace(/\./g, '');
+    } else if (numStr.includes(',') && numStr.includes('.')) {
+      numStr = numStr.replace(/\./g, '').replace(',', '.');
+    } else if (numStr.includes(',')) {
+      numStr = numStr.replace(',', '.');
+    }
+    valor = Math.round((parseFloat(numStr) || 0) * 100) / 100;
+  }
+
+  if (!valor || valor <= 0) {
+    return { reconhecido: false };
+  }
+
+  // Identifica cartão por nome ou palavra-chave
+  let cartaoId = null;
+  let cartaoNome = '';
+  let origem = 'auto';
+
+  const cartaoEncontrado = (S.cartoes || []).find(c => {
+    if (!c || c.ativo === false || !c.nome) return false;
+    return lower.includes(c.nome.toLowerCase());
+  });
+
+  if (cartaoEncontrado) {
+    cartaoId = cartaoEncontrado.id;
+    cartaoNome = cartaoEncontrado.nome;
+    origem = 'cartao';
+  } else if (/\b(?:cart[aã]o|cr[eé]dito)\b/i.test(lower)) {
+    const primeiroAtivo = (S.cartoes || []).find(c => c && c.ativo !== false);
+    if (primeiroAtivo) {
+      cartaoId = primeiroAtivo.id;
+      cartaoNome = primeiroAtivo.nome;
+      origem = 'cartao';
+    }
+  } else if (/\bva\b|vale[\s-]?alimenta[çc][aã]o/i.test(lower)) {
+    origem = 'VA';
+  } else if (/\bvr\b|vale[\s-]?refei[çc][aã]o/i.test(lower)) {
+    origem = 'VR';
+  } else if (/\b(?:pix|d[eé]bito|dinheiro|sal[aá]rio)\b/i.test(lower)) {
+    origem = 'salario';
+  }
+
+  // Identifica categoria
+  let cat = 'nao_planejado';
+  if (/(?:mercado|supermercado|a[çc]ougue|padaria|restaurante|ifood|lanche|pizza|almo[çc]o|jantar|caf[eé]|alimenta[çc][aã]o)/i.test(lower)) {
+    cat = 'alimentacao';
+  } else if (/(?:uber|99|gasolina|combust[ií]vel|estacionamento|[oô]nibus|metr[oô]|transporte)/i.test(lower)) {
+    cat = 'transporte';
+  } else if (/(?:farm[aá]cia|rem[eé]dio|m[eé]dico|consulta|exame|dentista|sa[uú]de)/i.test(lower)) {
+    cat = 'saude';
+  } else if (/(?:cinema|netflix|spotify|bar|show|viagem|hotel|lazer|jogo)/i.test(lower)) {
+    cat = 'lazer';
+  } else if (/(?:aluguel|luz|energia|[aá]gua|internet|condom[ií]nio|moradia|casa)/i.test(lower)) {
+    cat = 'moradia';
+  } else if (isReceita) {
+    cat = 'receita';
+  }
+
+  // Extrai descrição limpa
+  let desc = raw
+    .replace(/^(?:posso\s+comprar|d[aá]\s+pra\s+comprar|gastei|paguei|comprei|passei|recebi|ganhei|entrou|caiu|depositei|lance|lan[çc]ar|anote|anotar)\s+/i, '')
+    .replace(/r\$\s*[\d.,]+/gi, '')
+    .replace(/(?:^|\s)[\d]+(?:[.,]\d{1,2})?(?=\s|$|reais)/gi, '')
+    .replace(/\b(?:reais|em\s+\d+\s+parcelas?|\d+\s*x)\b/gi, '')
+    .replace(/\b(?:no|na|em|via|pelo|pela)\s+(?:cart[aã]o(?:\s+de\s+cr[eé]dito)?|cr[eé]dito|pix|d[eé]bito|dinheiro|va|vr|sal[aá]rio)\b/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+
+  if (cartaoNome) {
+    const rxCard = new RegExp(`\\b(?:no|na|em)\\s+${cartaoNome.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'gi');
+    desc = desc.replace(rxCard, '').replace(/\s{2,}/g, ' ').trim();
+  }
+  desc = desc.replace(/^(?:de|do|da|em|no|na|um|uma|algo)\s+/i, '').trim();
+  if (!desc) {
+    desc = isReceita ? 'Receita via Chat' : (typeof getNomeCategoria === 'function' ? getNomeCategoria(cat) : 'Lançamento via Chat');
+  }
+
+  return {
+    reconhecido: true,
+    tipo: isPossoComprar ? 'posso_comprar' : (isReceita ? 'receita' : 'gasto'),
+    valor,
+    parcelas,
+    origem,
+    cartaoId,
+    cartaoNome,
+    cat,
+    desc,
+    data: hoje
+  };
+}
+
+/**
+ * Confirma em 1 toque um lançamento sugerido no chat do Agente Norte, sem dupla contagem.
+ */
+function confirmarLancamentoNaturalChat(payloadId) {
+  const msgChat = (S.chat || []).find(m => m.payloadId === payloadId);
+  const payload = _norteLancamentosPendentes[payloadId] || (msgChat ? msgChat.lancamento : null);
+  if (!payload) return { ok: false, erro: 'Lançamento expirado ou não encontrado' };
+  if (payload.confirmado || (msgChat && msgChat.lancamentoConfirmado)) return { ok: true, jaConfirmado: true };
+  if (!(Number(payload.valor) > 0)) return { ok: false, erro: 'Valor inválido' };
+
+  const membro = typeof obterMembroAtivo === 'function' ? obterMembroAtivo() : null;
+  const titular = membro ? membro.nome : '';
+  let resultado = null;
+
+  if (payload.tipo === 'receita') {
+    if (!Array.isArray(S.receitas)) S.receitas = [];
+    const novaRec = {
+      id: Date.now(),
+      desc: payload.desc,
+      val: payload.valor,
+      tipo: 'extra',
+      data: payload.data,
+      titular
+    };
+    S.receitas.push(novaRec);
+    resultado = novaRec;
+  } else if (payload.cartaoId) {
+    // Cartão de crédito: grava exclusivamente em S.comprasCartao via salvarCompraCartao (zero dupla contagem)
+    const resCard = salvarCompraCartao({
+      cartaoId: payload.cartaoId,
+      desc: payload.desc,
+      val: payload.valor,
+      cat: payload.cat,
+      data: payload.data,
+      titular,
+      parcelado: payload.parcelas > 1,
+      parcelas: payload.parcelas
+    });
+    if (!resCard || !resCard.ok) return resCard || { ok: false };
+    resultado = resCard;
+  } else {
+    if (!Array.isArray(S.gastos)) S.gastos = [];
+    if (payload.parcelas > 1) {
+      const totalCentavos = Math.round(payload.valor * 100);
+      const baseCentavos = Math.floor(totalCentavos / payload.parcelas);
+      const restoCentavos = totalCentavos - (baseCentavos * payload.parcelas);
+      const grupoId = 'nlp_' + Date.now();
+      for (let i = 1; i <= payload.parcelas; i++) {
+        const vParc = (baseCentavos + (i === payload.parcelas ? restoCentavos : 0)) / 100;
+        const dt = adicionarMeses(payload.data, i - 1);
+        S.gastos.push({
+          id: Date.now() + i,
+          grupoId,
+          desc: `${payload.desc} (${i}/${payload.parcelas})`,
+          descOriginal: payload.desc,
+          val: vParc,
+          valTotal: payload.valor,
+          cat: payload.cat,
+          titular,
+          parcelado: true,
+          parcelaNum: i,
+          totalParcelas: payload.parcelas,
+          data: dt,
+          dataOriginal: dt,
+          pago: i === 1,
+          dataPagto: i === 1 ? dt : null
+        });
+      }
+      resultado = { grupoId, parcelas: payload.parcelas };
+    } else {
+      const baseGasto = {
+        id: Date.now(),
+        desc: payload.desc,
+        val: payload.valor,
+        cat: payload.cat,
+        data: payload.data,
+        titular,
+        origemPagamento: payload.origem || 'auto',
+        parcelado: false,
+        recorrente: false,
+        pago: true,
+        dataPagto: payload.data
+      };
+      const gastoFinal = typeof registrarGastoComBeneficio === 'function'
+        ? registrarGastoComBeneficio(baseGasto)
+        : baseGasto;
+      S.gastos.push(gastoFinal);
+      resultado = gastoFinal;
+    }
+  }
+
+  payload.confirmado = true;
+  if (msgChat) {
+    msgChat.lancamentoConfirmado = true;
+    if (msgChat.lancamento) msgChat.lancamento.confirmado = true;
+  }
+  if (typeof save === 'function') save();
+  if (typeof render === 'function') render();
+  renderChat();
+
+  if (typeof exibirToastNotificacao === 'function') {
+    exibirToastNotificacao(`Lançado: ${payload.desc} (${fmtReal(payload.valor)})`, '✅');
+  }
+
+  return { ok: true, tipo: payload.tipo, resultado };
 }
 
 async function sendMsg() {
@@ -13857,6 +14488,44 @@ async function sendMsg() {
     chatMsgsEl.scrollTop = 99999;
   }
 
+  // Intercepta lançamento financeiro natural ou simulação "Posso comprar?" antes da IA externa
+  const parsedNLP = interpretarLancamentoNatural(msg);
+  if (parsedNLP && parsedNLP.reconhecido) {
+    if (parsedNLP.tipo === 'posso_comprar') {
+      const sim = simularPossoComprar({
+        valor: parsedNLP.valor,
+        cat: parsedNLP.cat,
+        cartaoId: parsedNLP.cartaoId,
+        parcelas: parsedNLP.parcelas
+      });
+      S.chat.push({
+        role: 'model',
+        tipoCard: 'simulacao',
+        simulacao: sim,
+        lancamento: parsedNLP,
+        parts: [{ text: sim.resumo }],
+        data: hoje
+      });
+    } else {
+      const pid = 'nlp_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
+      _norteLancamentosPendentes[pid] = parsedNLP;
+      S.chat.push({
+        role: 'model',
+        tipoCard: 'confirmacao_lancamento',
+        payloadId: pid,
+        lancamento: parsedNLP,
+        lancamentoConfirmado: false,
+        parts: [{ text: `Entendi o lançamento: ${parsedNLP.desc} (${fmtReal(parsedNLP.valor)})` }],
+        data: hoje
+      });
+    }
+    if (typeof save === 'function') save();
+    const loadEl = document.getElementById(loadId);
+    if (loadEl && typeof loadEl.remove === 'function') loadEl.remove();
+    renderChat();
+    return;
+  }
+
   // Verifica se é uma ação autônoma do Agente Norte ou se está sem chave externa de API
   const msgLower = msg.toLowerCase();
   const ehAcaoNorte = /(?:marca(?:r)?|agenda(?:r)?|compromisso|adiciona(?:r)?\s+(?:no\s+)?calend[aá]rio|colo(?:ca|que)\s+(?:no\s+)?calend[aá]rio)/i.test(msgLower) ||
@@ -13870,7 +14539,8 @@ async function sendMsg() {
       : 'Agente Norte ativo em modo local offline.';
     S.chat.push({ role: 'model', parts: [{ text: respostaLocal }], data: hoje });
     if (typeof save === 'function') save();
-    document.getElementById(loadId)?.remove();
+    const loadEl = document.getElementById(loadId);
+    if (loadEl && typeof loadEl.remove === 'function') loadEl.remove();
     renderChat();
     return;
   }
@@ -13924,6 +14594,37 @@ function renderChat() {
   }
   el.innerHTML = msgsHoje.map(m => {
     const isUser = m.role === 'user';
+    if (!isUser && m.tipoCard === 'confirmacao_lancamento' && m.payloadId) {
+      const p = _norteLancamentosPendentes[m.payloadId] || m.lancamento;
+      if (p) {
+        const origemTxt = p.cartaoNome ? `💳 ${p.cartaoNome}` : (p.origem === 'VA' ? '🥗 VA' : p.origem === 'VR' ? '🍽️ VR' : '💰 Caixa/Salário');
+        const parcTxt = p.parcelas > 1 ? ` (${p.parcelas}x)` : '';
+        const confirmado = Boolean(m.lancamentoConfirmado || p.confirmado);
+        return `
+          <div class="ai-msg ai-bot" style="border:1px solid rgba(85,129,227,0.4);background:var(--bg2);">
+            <div style="font-size:12px;font-weight:700;color:var(--primary);margin-bottom:4px;">⚡ Lançamento Rápido Detectado</div>
+            <div style="font-size:13px;font-weight:700;color:var(--text);">${escapeHtml(p.desc)}${escapeHtml(parcTxt)}</div>
+            <div style="font-size:12px;color:var(--muted);margin:4px 0 8px;">
+              Valor: <strong style="color:${p.tipo === 'receita' ? 'var(--green)' : 'var(--red)'};">${fmt(p.valor)}</strong> • ${escapeHtml(origemTxt)}
+            </div>
+            ${confirmado
+              ? `<button type="button" class="btn" disabled style="margin:0;padding:8px 12px;font-size:12px;opacity:0.75;cursor:default;">✅ Lançado</button>`
+              : `<button type="button" class="btn btn-g" style="margin:0;padding:8px 12px;font-size:12px;" data-payload-id="${escapeHtml(m.payloadId)}" onclick="confirmarLancamentoNaturalChat(this.dataset.payloadId)">✓ Confirmar Lançamento</button>`
+            }
+          </div>
+        `;
+      }
+    }
+    if (!isUser && m.tipoCard === 'simulacao' && m.simulacao) {
+      const s = m.simulacao;
+      const corBorda = s.nivel === 'verde' ? 'rgba(34,197,94,0.45)' : s.nivel === 'amarelo' ? 'rgba(234,179,8,0.45)' : 'rgba(239,68,68,0.45)';
+      return `
+        <div class="ai-msg ai-bot" style="border:1px solid ${corBorda};background:var(--bg2);">
+          <div style="font-size:13px;font-weight:700;color:var(--text);margin-bottom:6px;">${escapeHtml(s.resumo)}</div>
+          ${(s.detalhes || []).map(d => `<div style="font-size:12px;color:var(--muted);margin-bottom:2px;">• ${escapeHtml(d)}</div>`).join('')}
+        </div>
+      `;
+    }
     const escaped = escapeHtml(m.parts?.[0]?.text || '');
     const txt = escaped.replace(/\n/g, '<br>').replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>');
     return `<div class="ai-msg ${isUser ? 'ai-user' : 'ai-bot'}">${txt}</div>`;
@@ -16595,8 +17296,8 @@ async function analisarDesperdiciosTop10IA() {
   }
 
   try {
-    const resumoItens = top10.map((t, idx) => `${idx + 1}. ${t.estabelecimento}: ${fmt(t.valorTotal)} (${t.qtdCompras} compras)`).join('\n');
-    const totalTop10 = fmt(top10.reduce((s, i) => s + i.valorTotal, 0));
+    const resumoItens = top10.map((t, idx) => `${idx + 1}. ${t.estabelecimento}: ${fmtReal(t.valorTotal)} (${t.qtdCompras} compras)`).join('\n');
+    const totalTop10 = fmtReal(top10.reduce((s, i) => s + i.valorTotal, 0));
 
     const prompt = `Você é o Consultor Financeiro Familiar do aplicativo "Negativo ao Milhão".
 Analise os 10 maiores gastos/estabelecimentos da família neste mês (${mesLabel(mesAtual)}):
@@ -19449,7 +20150,7 @@ function construirContextoAgenteNorte(membroId) {
         if (met) {
           cotasBeneficios.push(met);
           if (!fraseCotaBeneficios && met.cotaDiaria > 0) {
-            fraseCotaBeneficios = `🥗 Com o saldo atual de ${c.nome || c.tipo.toUpperCase()} (${fmt(met.saldoAtual)}), dá para gastar ${fmt(met.cotaDiaria)} por dia até a recarga do dia ${met.diaRecarga || 25}. `;
+            fraseCotaBeneficios = `🥗 Com o saldo atual de ${c.nome || c.tipo.toUpperCase()} (${fmtReal(met.saldoAtual)}), dá para gastar ${fmtReal(met.cotaDiaria)} por dia até a recarga do dia ${met.diaRecarga || 25}. `;
           }
         }
       });
@@ -19480,19 +20181,19 @@ function construirContextoAgenteNorte(membroId) {
       promptTexto += `- Grade hoje: ${gradeHoje.map(g => `${g.horaInicio} ${g.titulo}`).join(', ') || 'Sem aulas hoje'}.\n`;
     } else {
       promptTexto += `[PANORAMA FAMILIAR E FINANCEIRO]\n`;
-      promptTexto += `- Contas a vencer em 7 dias: ${fmt(totalContasVencer7Dias)} (${contasVencer7Dias.length} contas).\n`;
-      promptTexto += `- Compromissos nos próximos 7 dias: ${eventosSemana.length} eventos (Gasto previsto: ${fmt(totalGastoPrevistoEventos)}).\n`;
+      promptTexto += `- Contas a vencer em 7 dias: ${fmtReal(totalContasVencer7Dias)} (${contasVencer7Dias.length} contas).\n`;
+      promptTexto += `- Compromissos nos próximos 7 dias: ${eventosSemana.length} eventos (Gasto previsto: ${fmtReal(totalGastoPrevistoEventos)}).\n`;
       promptTexto += `- Lista de mercado: ${itensMercadoPendentes} itens pendentes.\n`;
       promptTexto += `- Ingredientes faltantes do cardápio: ${ingredientesFaltantesCardapio.length}.\n`;
       promptTexto += `- Documentos em alerta: ${documentosAlertas.length}.\n`;
       if (totaisFinanceiros) {
-        promptTexto += `- Caixa Real: ${fmt(totaisFinanceiros.saldoCaixaReal ?? totaisFinanceiros.saldoReal)} | Saldo Projetado: ${fmt(totaisFinanceiros.saldoProjetado)} | Dívidas: ${fmt(totaisFinanceiros.totalDiv)}.\n`;
+        promptTexto += `- Caixa Real: ${fmtReal(totaisFinanceiros.saldoCaixaReal ?? totaisFinanceiros.saldoReal)} | Saldo Projetado: ${fmtReal(totaisFinanceiros.saldoProjetado)} | Dívidas: ${fmtReal(totaisFinanceiros.totalDiv)}.\n`;
       }
       if (cotasBeneficios.length > 0) {
-        promptTexto += `- Benefícios VA/VR: ${cotasBeneficios.map(b => `${b.nome}: saldo ${fmt(b.saldoAtual)}, cota ${fmt(b.cotaDiaria)}/dia até dia ${b.diaRecarga}`).join('; ')}.\n`;
+        promptTexto += `- Benefícios VA/VR: ${cotasBeneficios.map(b => `${b.nome}: saldo ${fmtReal(b.saldoAtual)}, cota ${fmtReal(b.cotaDiaria)}/dia até dia ${b.diaRecarga}`).join('; ')}.\n`;
       }
       if (metasFamilia.length > 0) {
-        promptTexto += `- Metas: ${metasFamilia.map(m => `${m.titulo}: ${fmt(m.valorAtual)}/${fmt(m.valorAlvo)}`).join('; ')}.\n`;
+        promptTexto += `- Metas: ${metasFamilia.map(m => `${m.titulo}: ${fmtReal(m.valorAtual)}/${fmtReal(m.valorAlvo)}`).join('; ')}.\n`;
       }
     }
 
@@ -19552,7 +20253,7 @@ function gerarResumoSemanalNorte(membroId) {
     return `📅 Olá, ${ctx.membro.nome}! Esta semana você tem ${ctx.eventosSemana.length} compromissos agendados e ${ctx.tarefasPendentes.length} tarefas na rotina da casa. 🍽️ O cardápio semanal já está pronto com refeições planejadas e sua grade escolar está em dia! Bom aproveitamento da sua semana!`;
   }
 
-  let texto = `📅 Esta semana vencem ${fmt(ctx.totalContasVencer7Dias)} em contas e há ${ctx.eventosSemana.length} eventos com gasto previsto de ${fmt(ctx.totalGastoPrevistoEventos)}. 🛒 Faltam ${ctx.itensMercadoPendentes} itens na lista de mercado e o cardápio precisa de ${ctx.ingredientesFaltantesCardapio.length} ingredientes que não estão nela. ${ctx.fraseCotaBeneficios || ''}${ctx.alertaTetosTexto || ''}`.trim();
+  let texto = `📅 Esta semana vencem ${fmtReal(ctx.totalContasVencer7Dias)} em contas e há ${ctx.eventosSemana.length} eventos com gasto previsto de ${fmtReal(ctx.totalGastoPrevistoEventos)}. 🛒 Faltam ${ctx.itensMercadoPendentes} itens na lista de mercado e o cardápio precisa de ${ctx.ingredientesFaltantesCardapio.length} ingredientes que não estão nela. ${ctx.fraseCotaBeneficios || ''}${ctx.alertaTetosTexto || ''}`.trim();
   return texto;
 }
 
@@ -19786,18 +20487,18 @@ function gerarOrientacoesFazerSobrarDinheiro(membroId) {
     if (cotas.length > 0) {
       infoBeneficios = '\n🥗 **Cotas de VA/VR Disponíveis:**\n';
       cotas.forEach(b => {
-        infoBeneficios += `• ${b.nome}: ${fmt(b.saldoAtual)} (${fmt(b.cotaDiaria)}/dia restantes)\n`;
+        infoBeneficios += `• ${b.nome}: ${fmtReal(b.saldoAtual)} (${fmtReal(b.cotaDiaria)}/dia restantes)\n`;
       });
     }
 
     let diagnostico = '';
     if (saldo > 0) {
-      diagnostico = `Atualmente seu saldo mensal projetado é positivo em **${fmt(saldo)}**. É um ótimo momento para fortalecer a reserva de emergência da família!`;
+      diagnostico = `Atualmente seu saldo mensal projetado é positivo em **${fmtReal(saldo)}**. É um ótimo momento para fortalecer a reserva de emergência da família!`;
     } else {
-      diagnostico = `Atenção: seus gastos (${fmt(gas)}) estão superando ou no limite das receitas (${fmt(rec)}), deixando um saldo de **${fmt(saldo)}**.`;
+      diagnostico = `Atenção: seus gastos (${fmtReal(gas)}) estão superando ou no limite das receitas (${fmtReal(rec)}), deixando um saldo de **${fmtReal(saldo)}**.`;
     }
 
-    let resposta = `💡 **Diagnóstico Financeiro & Como Fazer Sobrar Dinheiro:**\n\n${diagnostico}\n• **Receitas Totais:** ${fmt(rec)}\n• **Gastos Totais:** ${fmt(gas)}\n• **Saldo em Caixa:** ${fmt(saldo)}${infoBeneficios}\n🎯 **3 Estratégias Práticas para Fazer Sobrar Dinheiro:**\n1. **Use o VA/VR como Escudo:** Faça mercado e refeições do dia a dia rigorosamente dentro da cota diária de VA/VR, evitando que despesas com alimentação invadam o saldo em reais da conta corrente.\n2. **Ordem de Ataque em Assinaturas:** Abra o módulo de Contas Fixas & Assinaturas e elimine serviços de streaming ou taxas recorrentes pouco usadas.\n3. **Corte Imediato de Supérfluos no Cartão:** Congele novas compras parceladas até que as faturas atuais reduzam seu peso na renda da casa.`;
+    let resposta = `💡 **Diagnóstico Financeiro & Como Fazer Sobrar Dinheiro:**\n\n${diagnostico}\n• **Receitas Totais:** ${fmtReal(rec)}\n• **Gastos Totais:** ${fmtReal(gas)}\n• **Saldo em Caixa:** ${fmtReal(saldo)}${infoBeneficios}\n🎯 **3 Estratégias Práticas para Fazer Sobrar Dinheiro:**\n1. **Use o VA/VR como Escudo:** Faça mercado e refeições do dia a dia rigorosamente dentro da cota diária de VA/VR, evitando que despesas com alimentação invadam o saldo em reais da conta corrente.\n2. **Ordem de Ataque em Assinaturas:** Abra o módulo de Contas Fixas & Assinaturas e elimine serviços de streaming ou taxas recorrentes pouco usadas.\n3. **Corte Imediato de Supérfluos no Cartão:** Congele novas compras parceladas até que as faturas atuais reduzam seu peso na renda da casa.`;
 
     return resposta;
   } catch (err) {
@@ -19882,7 +20583,7 @@ function responderPerguntaNorteLocal(pergunta, membroId) {
       }
       let resp = '🥗 Cotas Diárias de Benefícios (VA / VR):\n';
       ctx.cotasBeneficios.forEach(b => {
-        resp += `• ${b.nome} (${b.tipo.toUpperCase()}): Saldo de ${fmt(b.saldoAtual)} — Cota recomendada: ${fmt(b.cotaDiaria)}/dia até a recarga do dia ${b.diaRecarga} (${b.diasAteRecarga} dias restantes).\n`;
+        resp += `• ${b.nome} (${b.tipo.toUpperCase()}): Saldo de ${fmtReal(b.saldoAtual)} — Cota recomendada: ${fmtReal(b.cotaDiaria)}/dia até a recarga do dia ${b.diaRecarga} (${b.diasAteRecarga} dias restantes).\n`;
       });
       return resp.trim();
     }
@@ -19906,8 +20607,8 @@ function responderPerguntaNorteLocal(pergunta, membroId) {
         return '🎉 Parabéns! A família não possui dívidas ativas para simulação no momento.';
       }
       let resp = '⛄ Simulação de Quitação de Dívidas:\n';
-      resp += `• Bola de Neve: Quitação em ${sim.bolaDeNeve.mesesParaQuitar} meses (Total: ${fmt(sim.bolaDeNeve.totalPago)}). Foco na motivação quitando as menores primeiro!\n`;
-      resp += `• Avalanche: Quitação em ${sim.avalanche.mesesParaQuitar} meses (Total: ${fmt(sim.avalanche.totalPago)}). Economia de ${fmt(sim.avalanche.economiaJuros || (sim.bolaDeNeve.totalPago - sim.avalanche.totalPago))} em juros!\n`;
+      resp += `• Bola de Neve: Quitação em ${sim.bolaDeNeve.mesesParaQuitar} meses (Total: ${fmtReal(sim.bolaDeNeve.totalPago)}). Foco na motivação quitando as menores primeiro!\n`;
+      resp += `• Avalanche: Quitação em ${sim.avalanche.mesesParaQuitar} meses (Total: ${fmtReal(sim.avalanche.totalPago)}). Economia de ${fmtReal(sim.avalanche.economiaJuros || (sim.bolaDeNeve.totalPago - sim.avalanche.totalPago))} em juros!\n`;
       resp += `💡 ${sim.recomendacao}`;
       return resp;
     }
@@ -19923,7 +20624,7 @@ function responderPerguntaNorteLocal(pergunta, membroId) {
       let resp = '🎯 Progresso das Metas & Sonhos da Família:\n';
       ctx.metasFamilia.forEach(m => {
         const pct = m.valorAlvo > 0 ? Math.min(100, Math.round((m.valorAtual / m.valorAlvo) * 100)) : 0;
-        resp += `• ${m.icone || '🎯'} ${m.titulo}: ${fmt(m.valorAtual)} de ${fmt(m.valorAlvo)} (${pct}% concluído)\n`;
+        resp += `• ${m.icone || '🎯'} ${m.titulo}: ${fmtReal(m.valorAtual)} de ${fmtReal(m.valorAlvo)} (${pct}% concluído)\n`;
       });
       return resp.trim();
     }
@@ -19934,7 +20635,7 @@ function responderPerguntaNorteLocal(pergunta, membroId) {
         return '🔒 Informações financeiras reservadas aos responsáveis.';
       }
       const fixas = typeof detectarAssinaturasEContasFixas === 'function' ? detectarAssinaturasEContasFixas() : { itens: [], totalMensalRecorrente: 0, totalAnualProjetado: 0 };
-      return `🔄 A família possui ${fixas.itens.length} despesas fixas e assinaturas ativas, totalizando ${fmt(fixas.totalMensalRecorrente)}/mês (${fmt(fixas.totalAnualProjetado)}/ano). Abra o detector na aba Gastos para conferir oportunidades de corte!`;
+      return `🔄 A família possui ${fixas.itens.length} despesas fixas e assinaturas ativas, totalizando ${fmtReal(fixas.totalMensalRecorrente)}/mês (${fmtReal(fixas.totalAnualProjetado)}/ano). Abra o detector na aba Gastos para conferir oportunidades de corte!`;
     }
 
     // Fallback geral
@@ -21666,6 +22367,19 @@ if (typeof module !== 'undefined' && module.exports) {
     solicitarResetSenhaWhatsApp,
     isUsuarioAlex,
     iniciarNovoChatIA,
+    fmtReal,
+    fmt,
+    buildCtx,
+    sendMsg,
+    alternarModoDiscrecao,
+    atualizarIconeModoDiscrecao,
+    calcularCotaDiariaCaixaEDiasFolego,
+    simularPossoComprar,
+    abrirSimuladorPossoComprarNoAgente,
+    calcularProjecaoFaturasFuturas,
+    gerarAlertasFinanceirosProativos,
+    interpretarLancamentoNatural,
+    confirmarLancamentoNaturalChat,
     atualizarAppCompleto,
     exportarJSON,
     reconciliarRegistroFatura,
@@ -21788,6 +22502,16 @@ if (typeof window !== 'undefined') {
   window.solicitarResetSenhaWhatsApp = solicitarResetSenhaWhatsApp;
   window.isUsuarioAlex = isUsuarioAlex;
   window.iniciarNovoChatIA = iniciarNovoChatIA;
+  window.fmtReal = fmtReal;
+  window.alternarModoDiscrecao = alternarModoDiscrecao;
+  window.atualizarIconeModoDiscrecao = atualizarIconeModoDiscrecao;
+  window.calcularCotaDiariaCaixaEDiasFolego = calcularCotaDiariaCaixaEDiasFolego;
+  window.simularPossoComprar = simularPossoComprar;
+  window.abrirSimuladorPossoComprarNoAgente = abrirSimuladorPossoComprarNoAgente;
+  window.calcularProjecaoFaturasFuturas = calcularProjecaoFaturasFuturas;
+  window.gerarAlertasFinanceirosProativos = gerarAlertasFinanceirosProativos;
+  window.interpretarLancamentoNatural = interpretarLancamentoNatural;
+  window.confirmarLancamentoNaturalChat = confirmarLancamentoNaturalChat;
   window.excluirCartao = excluirCartao;
   window.navegarMesFatura = navegarMesFatura;
   window.popularSelectCartoesGasto = popularSelectCartoesGasto;

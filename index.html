@@ -788,6 +788,9 @@
       <span style="font-size:10px;opacity:0.7;">▾</span>
     </button>
     <div class="top-bar-actions">
+      <button type="button" class="icon-btn-circle" id="btn-modo-discricao" onclick="alternarModoDiscrecao()" title="Modo Discrição (Ocultar Valores)">
+        <span id="discricao-icon">👁️</span>
+      </button>
       <button type="button" class="icon-btn-circle" id="btn-theme-toggle" onclick="alternarTema()" title="Alternar tema Claro / Escuro">
         <span id="theme-icon">☀️</span>
       </button>
@@ -1212,6 +1215,8 @@
           </div>
         </div>
       </div>
+      <div class="card" id="card-cota-diaria-folego"></div>
+      <div class="card" id="card-alertas-proativos" style="display:none;"></div>
       <div class="grid2">
         <div class="mc"><p class="mc-label">Receitas</p><p class="mc-val c-green" id="r-rec">R$ 0</p></div>
         <div class="mc"><p class="mc-label">Gastos</p><p class="mc-val c-red" id="r-gas">R$ 0</p></div>
@@ -1272,6 +1277,7 @@
 
       <!-- CARTOES DE CRÉDITO -->
       <div id="cartoes-topo-container" style="display:flex;gap:10px;overflow-x:auto;padding-bottom:12px;margin-bottom:14px;"></div>
+      <div class="card" id="card-projecao-faturas-6m" style="margin-bottom:14px;display:none;"></div>
 
       <!-- FILTRO DE TITULAR -->
       <div id="filtro-titular-gastos" style="display:flex;gap:6px;margin-bottom:8px;overflow-x:auto;scrollbar-width:none;"></div>
@@ -1341,6 +1347,8 @@
 
       <!-- CHIPS RÁPIDOS DA ETAPA 8 -->
       <div class="qs-wrap" id="norte-chips-rapidos" style="display:flex; flex-wrap:wrap; gap:6px; margin-bottom:12px;">
+        <button type="button" class="qs" onclick="document.getElementById('ai-input').value='Gastei R$ ';document.getElementById('ai-input').focus();">💬 Lançar gasto</button>
+        <button type="button" class="qs" onclick="document.getElementById('ai-input').value='Posso comprar algo de R$ ';document.getElementById('ai-input').focus();">🤔 Posso comprar?</button>
         <button type="button" class="qs" onclick="ask('Resumo da Semana da Família')">📊 Resumo da Semana da Família</button>
         <button type="button" class="qs" onclick="ask('Quanto posso gastar de VA/VR por dia?')">🥗 Quanto posso gastar de VA/VR por dia?</button>
         <button type="button" class="qs" onclick="ask('O que falta comprar p/ o cardápio?')">🛒 O que falta comprar p/ o cardápio?</button>

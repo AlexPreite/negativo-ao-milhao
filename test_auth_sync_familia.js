@@ -1759,6 +1759,244 @@ test('extrairComImagem e chamarGeminiVisionCupom utilizam MODELOS_GEMINI_COMPROV
     assert.strictEqual(domMock.getElementById('g-is-recorrente').checked, false, 'Checkbox g-is-recorrente deve ser resetado');
   });
 
+  // ----------------------------------------------------
+  // 14. TESTES BENCHMARK V3 (SEÇÃO 4): DISCRIÇÃO, COTA/FÔLEGO, NLP CHAT, PROJEÇÃO 6M E ALERTAS
+  // ----------------------------------------------------
+  console.log('\n14. Verificação Benchmark v3 (Discrição, Cota/Fôlego, NLP Chat, Projeção 6M e Alertas):');
+
+  test('alternarModoDiscrecao() e fmt() ocultam valores com R$ ••••• quando ativo e restauram ao desativar', () => {
+    context.S.preferenciasNotificacao = { ocultarValores: false };
+    assert.ok(context.fmt(1250.5).includes('1.250,50'), 'Valor deve ser exibido normalmente quando discrição está desativada');
+
+    const ativo = context.alternarModoDiscrecao();
+    assert.strictEqual(ativo, true);
+    assert.strictEqual(context.fmt(1250.5), 'R$ •••••', 'fmt() deve mascarar valor quando Modo Discrição está ativo');
+
+    const desativo = context.alternarModoDiscrecao();
+    assert.strictEqual(desativo, false);
+    assert.ok(context.fmt(1250.5).includes('1.250,50'), 'fmt() deve voltar a exibir valor normal após desativar');
+  });
+
+  test('calcularCotaDiariaCaixaEDiasFolego() e simularPossoComprar() calculam cota, fôlego e níveis verde/amarelo/vermelho', () => {
+    const hojeYM = new Date().toISOString().slice(0, 7);
+    const mesAnt = context.adicionarMesesYM(hojeYM, -1);
+    context.S.configOrcamento = { diaInicioCiclo: 1 };
+    context.S.receitas = [{ id: 'r1', desc: 'Salário', val: 5000, data: `${hojeYM}-01` }];
+    context.S.gastos = [{ id: 'g1', desc: 'Aluguel', val: 2000, cat: 'moradia', data: `${hojeYM}-05`, pago: true }];
+    context.S.cartoes = [{ id: 'agi', nome: 'Agi', limiteTotal: 3000, diaFechamento: 20, diaVencimento: 27, ativo: true }];
+    context.S.comprasCartao = [];
+    context.S.faturasCartao = [];
+    context.S.investimentos = [{ id: 'inv1', banco: 'Nubank', valorInicial: 4000, taxaMensal: 0, dataInicio: `${mesAnt}-01` }];
+    context.S.tetosCategorias = [{ categoria: 'lazer', limiteMensal: 500 }];
+
+    const cota = context.calcularCotaDiariaCaixaEDiasFolego(`${hojeYM}-10`);
+    assert.strictEqual(cota.caixaLivre, 3000, 'Caixa livre deve ser 5000 - 2000 = 3000');
+    assert.ok(cota.diasRestantesCiclo >= 1, 'Deve calcular dias restantes positivos');
+    assert.ok(cota.cotaDiariaLivre > 0, 'Cota diária deve ser positiva');
+    assert.ok(cota.diasDeFolego > 0, 'Dias de fôlego deve ser positivo com caixa + reserva');
+
+    const simVerde = context.simularPossoComprar({ valor: 50, cat: 'lazer' });
+    assert.strictEqual(simVerde.aprovado, true);
+    assert.strictEqual(simVerde.nivel, 'verde');
+
+    const simAmarelo = context.simularPossoComprar({ valor: 450, cat: 'lazer' });
+    assert.strictEqual(simAmarelo.aprovado, true);
+    assert.strictEqual(simAmarelo.nivel, 'amarelo');
+
+    const simVermelho = context.simularPossoComprar({ valor: 4000, cat: 'lazer' });
+    assert.strictEqual(simVermelho.aprovado, false);
+    assert.strictEqual(simVermelho.nivel, 'vermelho');
+  });
+
+  await (async () => {
+    totalTests++;
+    try {
+      const hojeYM = new Date().toISOString().slice(0, 7);
+      context.S.cartoes = [{ id: 'agi', nome: 'Agi', limiteTotal: 5000, diaFechamento: 20, diaVencimento: 27, ativo: true }];
+      context.S.comprasCartao = [];
+      context.S.gastos = [];
+      context.S.chat = [];
+
+      const parsed = context.interpretarLancamentoNatural('Gastei R$ 300 em 3x no Agi mercado');
+      assert.strictEqual(parsed.reconhecido, true);
+      assert.strictEqual(parsed.tipo, 'gasto');
+      assert.strictEqual(parsed.valor, 300);
+      assert.strictEqual(parsed.parcelas, 3);
+      assert.strictEqual(parsed.cartaoId, 'agi');
+      assert.strictEqual(parsed.cat, 'alimentacao');
+
+      domMock.getElementById('ai-input').value = 'Gastei R$ 300 em 3x no Agi mercado';
+      await context.sendMsg();
+
+      const msgCard = context.S.chat.find(m => m.tipoCard === 'confirmacao_lancamento');
+      assert.ok(msgCard && msgCard.payloadId, 'Deve gerar card de confirmação em 1 toque no chat');
+
+      const resConf = context.confirmarLancamentoNaturalChat(msgCard.payloadId);
+      assert.strictEqual(resConf.ok, true);
+      assert.strictEqual(context.S.gastos.length, 0, 'Compra no cartão via chat não deve duplicar em S.gastos');
+      assert.strictEqual(context.S.comprasCartao.length, 3, 'Deve gerar 3 parcelas em S.comprasCartao');
+      assert.strictEqual(context.S.comprasCartao[0].val, 100);
+      assert.strictEqual(context.S.comprasCartao[0].mesFatura, hojeYM);
+
+      passedTests++;
+      console.log('  ✅ [PASS] interpretarLancamentoNatural() e confirmarLancamentoNaturalChat() lançam no cartão sem dupla contagem');
+    } catch (err) {
+      console.error('  ❌ [FAIL] interpretarLancamentoNatural() e confirmarLancamentoNaturalChat() lançam no cartão sem dupla contagem');
+      console.error('     Erro:', err.message);
+      throw err;
+    }
+  })();
+
+  test('calcularProjecaoFaturasFuturas(6) soma 6 meses de faturas futuras comprometidas', () => {
+    const hojeYM = new Date().toISOString().slice(0, 7);
+    context.S.cartoes = [{ id: 'agi', nome: 'Agi', limiteTotal: 5000, diaFechamento: 20, diaVencimento: 27, ativo: true }];
+    context.S.comprasCartao = [];
+    context.S.faturasCartao = [];
+
+    context.salvarCompraCartao({
+      cartaoId: 'agi',
+      desc: 'Geladeira',
+      val: 1200,
+      data: `${hojeYM}-05`,
+      parcelado: true,
+      parcelas: 6
+    });
+
+    const proj = context.calcularProjecaoFaturasFuturas(6);
+    assert.strictEqual(proj.meses.length, 6);
+    assert.strictEqual(proj.totalComprometido, 1200, 'Total comprometido nos 6 meses deve ser R$ 1.200');
+    assert.strictEqual(proj.meses[0].valor, 200);
+    assert.strictEqual(proj.meses[5].valor, 200);
+  });
+
+  test('gerarAlertasFinanceirosProativos() detecta anomalia de fatura, vencimento próximo e teto >= 80%', () => {
+    const hojeYM = new Date().toISOString().slice(0, 7);
+    const mesAnt1 = context.adicionarMesesYM(hojeYM, -1);
+    context.S.cartoes = [{ id: 'agi', nome: 'Agi', limiteTotal: 5000, diaFechamento: 5, diaVencimento: 12, ativo: true }];
+    context.S.faturasCartao = [];
+    context.S.comprasCartao = [
+      { id: 'c_ant', cartaoId: 'agi', desc: 'Histórico', val: 200, mesFatura: mesAnt1, cat: 'outros' },
+      { id: 'c_atu', cartaoId: 'agi', desc: 'Pico', val: 500, mesFatura: hojeYM, cat: 'alimentacao' }
+    ];
+    context.S.gastos = [];
+    context.S.tetosCategorias = [{ categoria: 'alimentacao', limiteMensal: 500 }];
+
+    const alertas = context.gerarAlertasFinanceirosProativos(`${hojeYM}-10`);
+    assert.ok(alertas.length >= 2 && alertas.length <= 3, 'Deve retornar entre 2 e 3 alertas proativos');
+    assert.ok(alertas.some(a => a.tipo === 'anomalia_fatura'), 'Deve detectar anomalia de fatura >= 25%');
+    assert.ok(alertas.some(a => a.tipo === 'vencimento_proximo'), 'Deve detectar vencimento nos próximos 5 dias');
+    assert.ok(alertas.some(a => a.tipo === 'teto_categoria'), 'Deve detectar categoria >= 80% do teto');
+  });
+
+  test('fmtReal() é imune ao Modo Discrição e buildCtx() nunca envia R$ ••••• para a IA', () => {
+    const hojeYM = new Date().toISOString().slice(0, 7);
+    context.S.receitas = [{ id: 'r_ctx', desc: 'Salário', val: 6500, data: `${hojeYM}-01` }];
+    context.S.gastos = [{ id: 'g_ctx', desc: 'Aluguel', val: 1800, cat: 'moradia', data: `${hojeYM}-05`, pago: true }];
+    context.S.preferenciasNotificacao = { ocultarValores: true };
+
+    assert.strictEqual(context.fmt(6500), 'R$ •••••', 'fmt() deve mascarar na UI');
+    assert.ok(context.fmtReal(6500).includes('6.500,00'), 'fmtReal() deve manter valor numérico real');
+    const ctxPrompt = context.buildCtx();
+    assert.ok(!ctxPrompt.includes('R$ •••••'), 'buildCtx() nunca deve enviar máscara para a IA');
+    assert.ok(ctxPrompt.includes('6.500,00'), 'buildCtx() deve conter os valores reais formatados via fmtReal()');
+
+    context.S.preferenciasNotificacao.ocultarValores = false;
+  });
+
+  test('confirmarLancamentoNaturalChat() funciona pós-reload usando S.chat quando _norteLancamentosPendentes está vazio', () => {
+    const hojeYM = new Date().toISOString().slice(0, 7);
+    context.S.gastos = [];
+    context.S.comprasCartao = [];
+    context.S.chat = [
+      {
+        role: 'model',
+        tipoCard: 'confirmacao_lancamento',
+        payloadId: 'nlp_reload_teste_1',
+        lancamentoConfirmado: false,
+        lancamento: {
+          reconhecido: true,
+          tipo: 'gasto',
+          valor: 45,
+          parcelas: 1,
+          origem: 'salario',
+          cartaoId: null,
+          cat: 'alimentacao',
+          desc: 'Padaria',
+          data: `${hojeYM}-10`
+        },
+        parts: [{ text: 'Entendi o lançamento: Padaria (R$ 45,00)' }],
+        data: `${hojeYM}-10`
+      }
+    ];
+
+    const res1 = context.confirmarLancamentoNaturalChat('nlp_reload_teste_1');
+    assert.strictEqual(res1.ok, true, 'Deve confirmar usando fallback em S.chat');
+    assert.strictEqual(context.S.gastos.length, 1);
+    assert.strictEqual(context.S.chat[0].lancamentoConfirmado, true, 'Deve marcar lancamentoConfirmado = true em S.chat');
+
+    const res2 = context.confirmarLancamentoNaturalChat('nlp_reload_teste_1');
+    assert.strictEqual(res2.jaConfirmado, true, 'Segunda chamada deve ser idempotente e não duplicar');
+    assert.strictEqual(context.S.gastos.length, 1);
+  });
+
+  test('simularPossoComprar() respeita parcelas futuras comprometidas via calcularLimiteCartao()', () => {
+    const hojeYM = new Date().toISOString().slice(0, 7);
+    const mesFuturo = context.adicionarMesesYM(hojeYM, 1);
+    context.S.receitas = [{ id: 'r_lim', desc: 'Salário', val: 10000, data: `${hojeYM}-01` }];
+    context.S.gastos = [];
+    context.S.cartoes = [{ id: 'agi', nome: 'Agi', limiteTotal: 1000, diaFechamento: 20, diaVencimento: 27, ativo: true }];
+    context.S.faturasCartao = [];
+    context.S.comprasCartao = [
+      { id: 'cp_fut', cartaoId: 'agi', desc: 'Parcela Futura', val: 800, mesFatura: mesFuturo, parcelado: true }
+    ];
+
+    // Limite disponível real é 1000 - 800 = 200; compra de 300 deve ser reprovada (vermelho)
+    const sim = context.simularPossoComprar({ valor: 300, cat: 'outros', cartaoId: 'agi', parcelas: 1 });
+    assert.strictEqual(sim.aprovado, false, 'Deve reprovar compra acima do limite disponível considerando parcelas futuras');
+    assert.strictEqual(sim.nivel, 'vermelho');
+  });
+
+  test('interpretarLancamentoNatural() extrai corretamente "3x de 100", "no 99 R$ 35" e "R$ 1.500"', () => {
+    const p1 = context.interpretarLancamentoNatural('Comprei 3x de 100 reais roupa');
+    assert.strictEqual(p1.reconhecido, true);
+    assert.strictEqual(p1.parcelas, 3);
+    assert.strictEqual(p1.valor, 100, '"3x de 100" deve extrair valor 100 e não 3');
+
+    const p2 = context.interpretarLancamentoNatural('Paguei corrida no 99 R$ 35');
+    assert.strictEqual(p2.reconhecido, true);
+    assert.strictEqual(p2.valor, 35, '"no 99 R$ 35" deve priorizar R$ 35 e não capturar 99');
+    assert.strictEqual(p2.cat, 'transporte');
+
+    const p3 = context.interpretarLancamentoNatural('Gastei R$ 1.500 no mercado');
+    assert.strictEqual(p3.reconhecido, true);
+    assert.strictEqual(p3.valor, 1500, '"R$ 1.500" deve ser convertido para 1500');
+
+    const pSemValor = context.interpretarLancamentoNatural('Comprei passagem aérea, como lanço?');
+    assert.strictEqual(pSemValor.reconhecido, false, 'Perguntas sem valor numérico não devem ser interceptadas como lançamento');
+  });
+
+  test('calcularProjecaoFaturasFuturas(6) desconta fatura já paga no mês', () => {
+    const hojeYM = new Date().toISOString().slice(0, 7);
+    context.S.cartoes = [{ id: 'agi', nome: 'Agi', limiteTotal: 5000, diaFechamento: 20, diaVencimento: 27, ativo: true }];
+    context.S.comprasCartao = [];
+    context.S.faturasCartao = [];
+
+    context.salvarCompraCartao({
+      cartaoId: 'agi',
+      desc: 'Curso',
+      val: 600,
+      data: `${hojeYM}-05`,
+      parcelado: true,
+      parcelas: 6
+    });
+    // Marca 1ª fatura (hojeYM) como paga
+    context.S.faturasCartao = [{ cartaoId: 'agi', mes: hojeYM, pago: true, valorPago: 100 }];
+
+    const proj = context.calcularProjecaoFaturasFuturas(6);
+    assert.strictEqual(proj.meses[0].valor, 0, 'Mês já pago deve ter comprometido 0');
+    assert.strictEqual(proj.totalComprometido, 500, 'Total comprometido deve descontar a fatura paga (600 - 100 = 500)');
+  });
+
   console.log('\n====================================================');
   console.log(` RESULTADO FINAL: ${passedTests}/${totalTests} TESTES APROVADOS COM SUCESSO!`);
   console.log('====================================================\n');
