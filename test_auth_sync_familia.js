@@ -1997,6 +1997,48 @@ test('extrairComImagem e chamarGeminiVisionCupom utilizam MODELOS_GEMINI_COMPROV
     assert.strictEqual(proj.totalComprometido, 500, 'Total comprometido deve descontar a fatura paga (600 - 100 = 500)');
   });
 
+  // ----------------------------------------------------
+  // 15. TESTES DO MURAL & CHAT DA FAMÍLIA (#m-chat-familia)
+  // ----------------------------------------------------
+  console.log('\n15. Verificação do Mural & Chat da Família (#m-chat-familia):');
+
+  test('Barra inferior e preview do #m-chat-familia possuem width:auto / flex-shrink:0 nos botões e compressão de foto', () => {
+    const labelFoto = htmlContent.match(/<label[^>]*for="chat-familia-input-foto"[^>]*>/i)?.[0] || '';
+    const btnEnviar = htmlContent.match(/<button[^>]*id="chat-familia-btn-enviar"[^>]*>/i)?.[0] || '';
+    const textarea = htmlContent.match(/<textarea[^>]*id="chat-familia-input-texto"[^>]*>/i)?.[0] || '';
+    const btnRemoverPreview = htmlContent.match(/<button[^>]*onclick="removerFotoAnexoChat\(\)"[^>]*>/i)?.[0] || '';
+
+    assert.ok(labelFoto.includes('width:auto') && labelFoto.includes('flex-shrink:0'), 'Botão de foto deve ter width:auto e flex-shrink:0');
+    assert.ok(btnEnviar.includes('width:auto') && btnEnviar.includes('flex-shrink:0'), 'Botão Enviar deve ter width:auto e flex-shrink:0');
+    assert.ok(textarea.includes('flex:1') && textarea.includes('min-width:120px'), 'Textarea deve ter flex:1 e min-width:120px');
+    assert.ok(btnRemoverPreview.includes('width:auto') && btnRemoverPreview.includes('flex-shrink:0'), 'Botão Remover preview deve ter width:auto e flex-shrink:0');
+    const appSrc = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+    assert.ok(appSrc.includes('redimensionarImagemCanvas(file, 800)'), 'aoSelecionarFotoChat deve comprimir foto com redimensionarImagemCanvas(file, 800)');
+  });
+
+  test('enviarMensagemFamilia(), alternarFixarMensagemFamilia(), reagirMensagemFamilia() e excluirMensagemFamilia() funcionam com IDs via string', () => {
+    context.S.mensagensFamilia = [];
+    const resEnvio = context.enviarMensagemFamilia({ texto: 'Recado teste' });
+    assert.strictEqual(resEnvio.ok, true, 'enviarMensagemFamilia() deve enviar apenas texto');
+    assert.strictEqual(resEnvio.mensagem.texto, 'Recado teste');
+
+    const msgIdStr = String(resEnvio.mensagem.id);
+    const resFixar = context.alternarFixarMensagemFamilia(msgIdStr);
+    assert.strictEqual(resFixar.ok, true, 'alternarFixarMensagemFamilia() deve aceitar ID como string');
+    assert.strictEqual(resFixar.fixada, true);
+
+    const resReagir = context.reagirMensagemFamilia(msgIdStr, '❤️');
+    assert.strictEqual(resReagir.ok, true, 'reagirMensagemFamilia() deve aceitar ID como string');
+    assert.ok(Array.isArray(resReagir.reacoes['❤️']) && resReagir.reacoes['❤️'].length === 1);
+
+    const resFoto = context.enviarMensagemFamilia({ anexoFotoUrl: 'https://exemplo.com/foto.jpg' });
+    assert.strictEqual(resFoto.ok, true, 'enviarMensagemFamilia() deve permitir enviar apenas foto');
+
+    const resExcluir = context.excluirMensagemFamilia(msgIdStr);
+    assert.strictEqual(resExcluir.ok, true, 'excluirMensagemFamilia() deve excluir mensagem por ID string');
+    assert.strictEqual(context.S.mensagensFamilia.length, 1, 'Deve restar apenas a mensagem com foto');
+  });
+
   console.log('\n====================================================');
   console.log(` RESULTADO FINAL: ${passedTests}/${totalTests} TESTES APROVADOS COM SUCESSO!`);
   console.log('====================================================\n');

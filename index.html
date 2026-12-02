@@ -3180,20 +3180,20 @@
         <img id="chat-familia-foto-preview-img" src="" style="width:36px; height:36px; object-fit:cover; border-radius:4px;"/>
         <span style="font-size:12px; color:var(--muted);">Foto anexada</span>
       </div>
-      <button type="button" class="btn" style="padding:4px 8px; font-size:11px;" onclick="removerFotoAnexoChat()">✕ Remover</button>
+      <button type="button" class="btn" style="width:auto; flex-shrink:0; margin:0; padding:4px 8px; font-size:11px;" onclick="removerFotoAnexoChat()">✕ Remover</button>
     </div>
 
     <!-- BARRA INFERIOR DE ENVIO DE MENSAGEM -->
     <div style="background:var(--bg2); border:1px solid var(--border); border-radius:12px; padding:8px 10px;">
       <div style="display:flex; gap:8px; align-items:center;">
-        <textarea id="chat-familia-input-texto" rows="1" placeholder="Escreva um recado para a família..." style="flex:1; resize:none; padding:8px 10px; font-size:13px; border-radius:8px; border:1px solid var(--border); max-height:80px;" onkeydown="if(event.key === 'Enter' && !event.shiftKey){ event.preventDefault(); enviarMensagemChatModal(); }"></textarea>
+        <textarea id="chat-familia-input-texto" rows="1" placeholder="Escreva um recado para a família..." style="flex:1; min-width:120px; width:auto; min-height:40px; background:var(--bg3); color:var(--text); resize:none; padding:8px 10px; font-size:13px; border-radius:8px; border:1px solid var(--border); max-height:80px;" onkeydown="if(event.key === 'Enter' && !event.shiftKey){ event.preventDefault(); enviarMensagemChatModal(); }"></textarea>
         
-        <label for="chat-familia-input-foto" class="btn" style="cursor:pointer; padding:8px 10px; font-size:14px; margin:0;" title="Anexar Foto">
+        <label for="chat-familia-input-foto" class="btn" style="width:auto; flex-shrink:0; cursor:pointer; padding:8px 10px; font-size:14px; margin:0;" title="Anexar Foto">
           📷
           <input type="file" id="chat-familia-input-foto" accept="image/*" style="display:none;" onchange="aoSelecionarFotoChat(event)"/>
         </label>
 
-        <button type="button" class="btn btn-g" id="chat-familia-btn-enviar" style="padding:8px 14px; font-weight:700; font-size:13px;" onclick="enviarMensagemChatModal()">
+        <button type="button" class="btn btn-g" id="chat-familia-btn-enviar" style="width:auto; flex-shrink:0; margin:0; padding:8px 14px; font-weight:700; font-size:13px;" onclick="enviarMensagemChatModal()">
           Enviar
         </button>
       </div>

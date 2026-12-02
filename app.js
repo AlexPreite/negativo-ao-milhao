@@ -17496,7 +17496,7 @@ function enviarMensagemFamilia(params = {}) {
       membroNome: autor.nome,
       membroCor: autor.cor || '#5581E3',
       membroIniciais: autor.iniciais || autor.nome.slice(0, 2).toUpperCase(),
-      texto: escapeHtml(textoOriginal),
+      texto: textoOriginal,
       anexoFotoUrl: anexoFotoUrl,
       fixada: fixarNoTopo,
       lidoPorIds: [autor.id],
@@ -17513,7 +17513,7 @@ function enviarMensagemFamilia(params = {}) {
     registrarNotificacaoFamilia({
       tipo: 'mensagens',
       titulo: fixarNoTopo ? '📌 Novo Recado no Mural' : '💬 Mensagem no Chat Familiar',
-      texto: `${autor.nome}: ${textoOriginal.slice(0, 60)}`,
+      texto: `${autor.nome}: ${textoOriginal ? textoOriginal.slice(0, 60) : '📷 Foto anexada'}`,
       icone: fixarNoTopo ? '📌' : '💬'
     });
 
@@ -17541,7 +17541,7 @@ function enviarMensagemFamilia(params = {}) {
  */
 function alternarFixarMensagemFamilia(msgId) {
   try {
-    const msg = (S.mensagensFamilia || []).find(m => m.id === msgId);
+    const msg = (S.mensagensFamilia || []).find(m => String(m.id) === String(msgId));
     if (!msg) {
       return { ok: false, motivo: 'mensagem_nao_encontrada' };
     }
@@ -17579,7 +17579,7 @@ function alternarFixarMensagemFamilia(msgId) {
  */
 function reagirMensagemFamilia(msgId, emoji) {
   try {
-    const msg = (S.mensagensFamilia || []).find(m => m.id === msgId);
+    const msg = (S.mensagensFamilia || []).find(m => String(m.id) === String(msgId));
     if (!msg) {
       return { ok: false, motivo: 'mensagem_nao_encontrada' };
     }
@@ -17629,7 +17629,7 @@ function reagirMensagemFamilia(msgId, emoji) {
  */
 function excluirMensagemFamilia(msgId) {
   try {
-    const idx = (S.mensagensFamilia || []).findIndex(m => m.id === msgId);
+    const idx = (S.mensagensFamilia || []).findIndex(m => String(m.id) === String(msgId));
     if (idx < 0) {
       return { ok: false, motivo: 'mensagem_nao_encontrada' };
     }
@@ -17912,7 +17912,7 @@ function renderChatFamiliaModal() {
                 </div>
               ` : ''}
             </div>
-            <button type="button" class="btn" style="padding:4px 8px; font-size:11px; flex-shrink:0;" title="Desfixar recado" onclick="alternarFixarMensagemFamilia('${escapeHtml(String(f.id))}')">
+            <button type="button" class="btn" style="width:auto; padding:4px 8px; font-size:11px; flex-shrink:0;" title="Desfixar recado" data-msg-id="${escapeHtml(String(f.id))}" onclick="alternarFixarMensagemFamilia(this.dataset.msgId)">
               📌 Desfixar
             </button>
           </div>
@@ -17935,7 +17935,7 @@ function renderChatFamiliaModal() {
   }
 
   msgsContainer.innerHTML = todasMsgs.map(msg => {
-    const souAutor = msg.membroId === mAtivo.id;
+    const souAutor = String(msg.membroId) === String(mAtivo.id);
     const horaFmt = new Date(msg.criadoEm).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     const reacoesKeys = msg.reacoes ? Object.keys(msg.reacoes) : [];
 
@@ -17971,10 +17971,10 @@ function renderChatFamiliaModal() {
 
             <!-- MENU DE AÇÕES RÁPIDAS (REAGIR, FIXAR, EXCLUIR) -->
             <div style="display:flex; align-items:center; gap:4px;">
-              <button type="button" style="background:transparent; border:none; cursor:pointer; font-size:12px; padding:0 2px;" title="Reagir" onclick="reagirMensagemFamilia('${msg.id}', '❤️')">❤️</button>
-              <button type="button" style="background:transparent; border:none; cursor:pointer; font-size:12px; padding:0 2px;" title="Reagir" onclick="reagirMensagemFamilia('${msg.id}', '👍')">👍</button>
-              <button type="button" style="background:transparent; border:none; cursor:pointer; font-size:12px; padding:0 2px;" title="${msg.fixada ? 'Desfixar' : 'Fixar no Mural'}" onclick="alternarFixarMensagemFamilia('${msg.id}')">📌</button>
-              <button type="button" style="background:transparent; border:none; cursor:pointer; font-size:11px; padding:0 2px; color:inherit; opacity:0.7;" title="Excluir" onclick="confirmarExcluirMensagemModal('${msg.id}')">🗑️</button>
+              <button type="button" style="background:transparent; border:none; cursor:pointer; font-size:12px; padding:0 2px;" title="Reagir" data-msg-id="${escapeHtml(String(msg.id))}" data-emoji="❤️" onclick="reagirMensagemFamilia(this.dataset.msgId, this.dataset.emoji)">❤️</button>
+              <button type="button" style="background:transparent; border:none; cursor:pointer; font-size:12px; padding:0 2px;" title="Reagir" data-msg-id="${escapeHtml(String(msg.id))}" data-emoji="👍" onclick="reagirMensagemFamilia(this.dataset.msgId, this.dataset.emoji)">👍</button>
+              <button type="button" style="background:transparent; border:none; cursor:pointer; font-size:12px; padding:0 2px;" title="${msg.fixada ? 'Desfixar' : 'Fixar no Mural'}" data-msg-id="${escapeHtml(String(msg.id))}" onclick="alternarFixarMensagemFamilia(this.dataset.msgId)">📌</button>
+              <button type="button" style="background:transparent; border:none; cursor:pointer; font-size:11px; padding:0 2px; color:inherit; opacity:0.7;" title="Excluir" data-msg-id="${escapeHtml(String(msg.id))}" onclick="confirmarExcluirMensagemModal(this.dataset.msgId)">🗑️</button>
             </div>
           </div>
 
@@ -17985,8 +17985,8 @@ function renderChatFamiliaModal() {
                 const membrosReagiram = msg.reacoes[emoji] || [];
                 const euReagi = membrosReagiram.includes(mAtivo.id);
                 return `
-                  <span class="chat-reacao-badge ${euReagi ? 'minha' : ''}" onclick="reagirMensagemFamilia('${msg.id}', '${emoji}')" title="${membrosReagiram.length} reação(ões)">
-                    ${emoji} ${membrosReagiram.length}
+                  <span class="chat-reacao-badge ${euReagi ? 'minha' : ''}" data-msg-id="${escapeHtml(String(msg.id))}" data-emoji="${escapeHtml(emoji)}" onclick="reagirMensagemFamilia(this.dataset.msgId, this.dataset.emoji)" title="${membrosReagiram.length} reação(ões)">
+                    ${escapeHtml(emoji)} ${membrosReagiram.length}
                   </span>
                 `;
               }).join('')}
@@ -18030,20 +18030,36 @@ function fecharModalChatFamilia() {
   removerFotoAnexoChat();
 }
 
-function aoSelecionarFotoChat(event) {
+async function aoSelecionarFotoChat(event) {
   if (typeof document === 'undefined') return;
   const file = event && event.target && event.target.files ? event.target.files[0] : null;
   if (!file) return;
 
-  const reader = new FileReader();
-  reader.onload = function(e) {
-    fotoAnexoRascunhoChat = e.target.result;
+  const exibirPreview = (dataUrl) => {
+    fotoAnexoRascunhoChat = dataUrl;
     const previewBox = document.getElementById('chat-familia-foto-preview-box');
     const previewImg = document.getElementById('chat-familia-foto-preview-img');
     if (previewBox && previewImg) {
       previewImg.src = fotoAnexoRascunhoChat;
       previewBox.style.display = 'flex';
     }
+  };
+
+  if (typeof redimensionarImagemCanvas === 'function') {
+    try {
+      const comprimida = await redimensionarImagemCanvas(file, 800);
+      if (comprimida) {
+        exibirPreview(comprimida);
+        return;
+      }
+    } catch (errComp) {
+      console.warn('Aviso ao comprimir imagem para o chat, usando fallback FileReader:', errComp);
+    }
+  }
+
+  const reader = new FileReader();
+  reader.onload = function(e) {
+    exibirPreview(e.target.result);
   };
   reader.onerror = function(err) {
     console.error('Erro ao ler foto para chat:', err);
